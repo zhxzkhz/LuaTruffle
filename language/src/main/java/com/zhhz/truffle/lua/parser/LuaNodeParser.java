@@ -45,6 +45,11 @@ public class LuaNodeParser extends LuaBaseParser {
             return literalTarget;
         }
 
+        // 在解析前建立懒 Proto 来源：parseFunction 按源码前序进入，可以边解析边
+        // 给函数字面量登记下标，省掉解析后遍历整棵 AST 的 collectFunctionLiterals。
+        visitor.lazyProtos = new com.zhhz.truffle.lua.bytecode.LazyProtos(source.getName(),
+                () -> textForParsing(source));
+
         parseLuaImpl(source, visitor);
 
         final int functionStartPos = 0;
@@ -59,7 +64,8 @@ public class LuaNodeParser extends LuaBaseParser {
         rootNode.setChunk(true);
         rootNode.insert(rootBlock);
 
-        attachLazyProtos(source, rootNode);
+        // 函数字面量已在解析时登记到同一个 LazyProtos 上；这里只补主 chunk 的下标 0。
+        rootNode.setLazyProto(visitor.lazyProtos, 0);
 
         return rootNode.getCallTarget();
     }
@@ -203,47 +209,15 @@ public class LuaNodeParser extends LuaBaseParser {
     }
 
     /**
-     * 为源码函数登记按需编译的字节码 {@link com.zhhz.truffle.lua.bytecode.Proto}，
-     * 仅用于 {@code string.dump} 与 {@code debug.*} 的静态信息查询。
+     * 为 chunk 根节点登记懒 Proto 来源（下标 0）。
      *
-     * <p>与旧实现的区别：这里不再立即用 CST 编译整棵 Proto 树，而是记录源码位置与
-     * 该函数在 chunk 前序遍历中的下标；第一次查询时才重新解析编译并缓存。绝大多数
-     * 脚本永远不会调用 {@code string.dump}，因此省掉了整整一遍字节码编译。
+     * <p>函数字面量在 {@code parseFunction} 解析时已按前序下标各自登记（见
+     * {@link #lazyProtos}），因此这里不再遍历整棵 AST。Proto 仍然只在第一次
+     * 被 {@code string.dump}/{@code debug.*} 查询时才重新解析编译。
      */
     private static void attachLazyProtos(Source source, LuaRootNode rootNode) {
-        com.zhhz.truffle.lua.bytecode.LazyProtos lazy =
-                new com.zhhz.truffle.lua.bytecode.LazyProtos(source.getName(),
-                        () -> textForParsing(source));
-        rootNode.setLazyProto(lazy, 0);
-
-        List<LuaFunctionLiteralNode> literals = new ArrayList<>();
-        collectFunctionLiterals(rootNode, literals);
-        for (int i = 0; i < literals.size(); i++) {
-            RootCallTarget callTarget = literals.get(i).getCallTarget();
-            if (callTarget != null && callTarget.getRootNode() instanceof LuaRootNode literalRoot) {
-                literalRoot.setLazyProto(lazy, i + 1);
-            }
-        }
-    }
-
-    private static void collectFunctionLiterals(com.oracle.truffle.api.nodes.Node node,
-                                                List<LuaFunctionLiteralNode> out) {
-        for (com.oracle.truffle.api.nodes.Node child : node.getChildren()) {
-            if (child instanceof LuaFunctionLiteralNode literal) {
-                out.add(literal);
-                // 函数体在其自身 RootNode 中，而不是字面量节点的子节点，需显式下探，
-                // 否则会漏掉嵌套在其他函数内部的函数（如 errors.lua 的匿名 aux）。
-                RootCallTarget callTarget = literal.getCallTarget();
-                if (callTarget != null) {
-                    com.oracle.truffle.api.nodes.RootNode literalRoot = callTarget.getRootNode();
-                    if (literalRoot != null) {
-                        collectFunctionLiterals(literalRoot, out);
-                    }
-                }
-            } else {
-                collectFunctionLiterals(child, out);
-            }
-        }
+        rootNode.setLazyProto(new com.zhhz.truffle.lua.bytecode.LazyProtos(source.getName(),
+                () -> textForParsing(source)), 0);
     }
 
 
@@ -251,6 +225,16 @@ public class LuaNodeParser extends LuaBaseParser {
     private final LuaExpressionVisitor expressionVisitor = new LuaExpressionVisitor();
 
     private LuaStatementNode rootBlock = null;
+
+    /**
+     * 下一个函数字面量在 chunk 前序 Proto 树中的下标（主 chunk 为 0）。
+     * {@code parseFunction} 按源码前序进入，因此直接计数即可，与字节码编译器
+     * flatten 出的 Proto 顺序一致，无需解析后遍历整棵 AST。
+     */
+    private int nextFunctionLiteralIndex = 1;
+
+    /** 当前 chunk 的懒 Proto 来源；纯数据表快速路径不经过 AST 解析，保持为 null。 */
+    private com.zhhz.truffle.lua.bytecode.LazyProtos lazyProtos;
 
     private int currentFixedParamCount;
     private boolean currentIsVariadic;
@@ -1898,6 +1882,10 @@ public class LuaNodeParser extends LuaBaseParser {
      * @return 一个 LuaFunctionLiteralNode，当它被执行时，会创建一个新的 Lua 函数实例。
      */
     private LuaExpressionNode parseFunction(LuaParser.FuncnameContext funcNameCtx, LuaParser.FuncbodyContext funcBody, TruffleString functionName) {
+        // 函数字面量在进入函数体前按源码前序取号，与字节码编译器 flatten 出的
+        // Proto 顺序一致；嵌套函数随后取到更大的下标。
+        int protoIndex = nextFunctionLiteralIndex++;
+
         // --- 1. 参数解析 ---
         // 初始化一个列表，用于存储解析出的函数参数的名称。
         var parList = funcBody.parlist();
@@ -2021,6 +2009,9 @@ public class LuaNodeParser extends LuaBaseParser {
         rootNode.setVariadic(isVariadic);
         rootNode.setChunk(false);
         rootNode.setUpvalueDescriptors(upvalueRegistry.values().toArray(new LuaRootNode.UpvalueDescriptor[0]));
+        if (lazyProtos != null) {
+            rootNode.setLazyProto(lazyProtos, protoIndex);
+        }
 
         // 【创建函数字面量节点】
         // 这个节点是一个表达式节点。当它在运行时被执行时，它的作用就是创建一个真正的 LuaFunction 对象（闭包）。
