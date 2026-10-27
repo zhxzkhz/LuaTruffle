@@ -1,5 +1,6 @@
 package com.zhhz.truffle.lua.nodes.access;
 
+import com.oracle.truffle.api.CompilerDirectives;
 import com.oracle.truffle.api.CompilerDirectives.TruffleBoundary;
 import com.oracle.truffle.api.dsl.*;
 import com.oracle.truffle.api.interop.InteropLibrary;
@@ -7,6 +8,7 @@ import com.oracle.truffle.api.interop.TruffleObject;
 import com.oracle.truffle.api.interop.UnknownIdentifierException;
 import com.oracle.truffle.api.interop.UnsupportedMessageException;
 import com.oracle.truffle.api.library.CachedLibrary;
+import com.oracle.truffle.api.nodes.ExplodeLoop;
 import com.oracle.truffle.api.nodes.Node;
 import com.oracle.truffle.api.nodes.NodeInfo;
 import com.oracle.truffle.api.object.DynamicObjectLibrary;
@@ -36,6 +38,17 @@ import com.zhhz.truffle.lua.runtime.LuaValue;
 public abstract class LuaReadTableNode extends LuaExpressionNode {
 
     static final int CACHE_LIMIT = 4;
+
+    /** __index 元表内联缓存的条目数；超出后轮换，避免一个热点退化为 boundary 调用。 */
+    private static final int INDEX_CACHE_LIMIT = 4;
+
+    @Child private InteropLibrary indexInterop = InteropLibrary.getFactory().createDispatched(3);
+
+    @CompilerDirectives.CompilationFinal(dimensions = 1)
+    private final IndexCache[] indexCaches = new IndexCache[INDEX_CACHE_LIMIT];
+
+    @CompilerDirectives.CompilationFinal
+    private int indexCacheCursor;
 
     /**
      * 返回代表 "table" 的子表达式节点。
@@ -133,7 +146,7 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
                 return result;
             }
         }
-        return readWithMetatable(this, object, key, null);
+        return readWithMetatable(object, key);
     }
 
     @TruffleBoundary
@@ -177,54 +190,74 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
                 }
             }
         }
-        return readWithMetatable(node, table, key, indexSuffix);
+        return readWithMetatableUncached(node, table, key, indexSuffix);
     }
 
 
     // --- 慢路径：元表处理 ---
 
     /**
-     * 【新增】处理元表查找的慢路径方法。
-     * 使用 @TruffleBoundary 告诉 JIT 编译器不要尝试编译和内联这个方法。
+     * 处理 table / string 等值的 {@code __index} 回退。
+     *
+     * <p>元表与 {@code __index} 值按元表身份做内联缓存；{@code __index} 变化时通过
+     * {@link LuaTable#getIndexVersion()} 失效。函数形态不再使用 uncached interop，
+     * 而是走缓存的 InteropLibrary，让 {@link LuaFunction} 自身的 DirectCallNode 缓存生效。
      */
-    @TruffleBoundary
     private Object readWithMetatable(Object table, Object key) {
-        return readWithMetatable(this, table, key, null);
+        return readWithMetatable(this, table, key, null, indexCaches, indexInterop);
     }
 
-    private static Object readWithMetatable(Node node, Object table, Object key, String indexSuffix) {
-        LuaContext context = LuaContext.get(node);
+    private static Object readWithMetatableUncached(Node node, Object table, Object key, String indexSuffix) {
+        return readWithMetatable(node, table, key, indexSuffix, null, InteropLibrary.getUncached());
+    }
+
+    private static Object readWithMetatable(Node node, Object table, Object key, String indexSuffix,
+                                            IndexCache[] caches, InteropLibrary interop) {
         DynamicObjectLibrary objLib = DynamicObjectLibrary.getUncached();
         Object current = table;
+        LuaContext context = null;
         for (int loop = 0; loop < MAX_TAG_LOOP; loop++) {
             Object indexValue;
+            LuaTable metatable;
             if (current instanceof LuaTable luaTable) {
                 Object result = luaTable.rawget(key, objLib);
                 if (result != LuaNil.SINGLETON) {
                     return result;
                 }
-                LuaTable metatable = context.getEffectiveMetatable(current);
+                metatable = luaTable.getMetatable();
                 if (metatable == null) {
-                    return LuaNil.SINGLETON;
-                }
-                indexValue = metatable.rawget(LuaMetatables.__INDEX);
-                if (indexValue == LuaNil.SINGLETON) {
                     return LuaNil.SINGLETON;
                 }
             } else {
-                LuaTable metatable = context.getEffectiveMetatable(current);
-                if (metatable == null) {
-                    return finishMissingIndex(node, table, indexSuffix);
+                if (context == null) {
+                    context = LuaContext.get(node);
                 }
-                indexValue = metatable.rawget(LuaMetatables.__INDEX);
-                if (indexValue == LuaNil.SINGLETON) {
+                metatable = context.getEffectiveMetatable(current);
+                if (metatable == null) {
                     return finishMissingIndex(node, table, indexSuffix);
                 }
             }
 
+            IndexCache cached = caches == null ? null : findIndexCache(caches, metatable);
+            if (cached != null) {
+                indexValue = cached.indexValue;
+            } else {
+                indexValue = metatable.rawget(LuaMetatables.__INDEX, objLib);
+                if (caches != null && node instanceof LuaReadTableNode readNode) {
+                    readNode.insertIndexCache(metatable, indexValue);
+                }
+            }
+
+            if (indexValue == LuaNil.SINGLETON) {
+                if (current instanceof LuaTable) {
+                    return LuaNil.SINGLETON;
+                }
+                return finishMissingIndex(node, table, indexSuffix);
+            }
+
             if (indexValue instanceof LuaFunction) {
                 try {
-                    Object result = InteropLibrary.getUncached().execute(indexValue, current, key);
+                    Object result = interop.execute(indexValue, current, key);
                     return LuaMultiValue.firstValue(result);
                 } catch (LuaException luaError) {
                     // 标准 Lua 中元方法抛出的错误对象原样向上传播（不做包装），
@@ -239,6 +272,46 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
             current = indexValue;
         }
         throw LuaException.create("gettable chain too long; possible loop", node);
+    }
+
+    @ExplodeLoop
+    private static IndexCache findIndexCache(IndexCache[] caches, LuaTable metatable) {
+        for (int i = 0; i < INDEX_CACHE_LIMIT; i++) {
+            IndexCache cache = caches[i];
+            if (cache != null && cache.metatable == metatable) {
+                return cache.version == metatable.getIndexVersion() ? cache : null;
+            }
+        }
+        return null;
+    }
+
+    private void insertIndexCache(LuaTable metatable, Object indexValue) {
+        CompilerDirectives.transferToInterpreterAndInvalidate();
+        int slot = -1;
+        for (int i = 0; i < INDEX_CACHE_LIMIT; i++) {
+            IndexCache cache = indexCaches[i];
+            if (cache == null || cache.metatable == metatable) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = indexCacheCursor;
+            indexCacheCursor = (indexCacheCursor + 1) % INDEX_CACHE_LIMIT;
+        }
+        indexCaches[slot] = new IndexCache(metatable, indexValue, metatable.getIndexVersion());
+    }
+
+    private static final class IndexCache {
+        final LuaTable metatable;
+        final Object indexValue;
+        final int version;
+
+        IndexCache(LuaTable metatable, Object indexValue, int version) {
+            this.metatable = metatable;
+            this.indexValue = indexValue;
+            this.version = version;
+        }
     }
 
 

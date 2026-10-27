@@ -29,7 +29,7 @@ public abstract class LuaNextBuiltinNode extends LuaBuiltinNode {
 
         Object key = (arguments.length > 1) ? arguments[1] : LuaNil.SINGLETON;
 
-        Object nextKey = table.nextKey(key, objLib);
+        Object nextKey = table.nextKey(key);
 
         if (nextKey == LuaNil.SINGLETON) {
             return LuaNil.SINGLETON;

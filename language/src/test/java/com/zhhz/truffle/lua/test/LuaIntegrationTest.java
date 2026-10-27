@@ -363,6 +363,71 @@ public class LuaIntegrationTest extends AbstractLuaTest {
     }
 
     @Test
+    public void testIndexMetamethodCacheInvalidation() {
+        assertTrue(eval("""
+                local function get(o) return o.value end
+                local mt = { __index = { value = 1 } }
+                local t = setmetatable({}, mt)
+
+                local first = get(t)
+                mt.__index = { value = 2 }
+                local second = get(t)
+                rawset(mt, "__index", { value = 3 })
+                local third = get(t)
+
+                setmetatable(t, { __index = { value = 4 } })
+                local fourth = get(t)
+                return first == 1 and second == 2 and third == 3 and fourth == 4
+                """).asBoolean());
+    }
+
+    @Test
+    public void testIndexMetamethodFunctionAndChain() {
+        assertTrue(eval("""
+                local function get(o) return o.value end
+                local f = setmetatable({}, { __index = function(_, k) return k .. "!" end })
+                local functionValue = get(f)
+
+                local leaf = { value = 9 }
+                local mid = setmetatable({}, { __index = leaf })
+                local top = setmetatable({}, { __index = mid })
+                local chainValue = get(top)
+
+                local multi = setmetatable({}, { __index = function() return 7, 8 end })
+                return functionValue == "value!" and chainValue == 9 and get(multi) == 7
+                """).asBoolean());
+    }
+
+    @Test
+    public void testTableMixedKeyTypesAndIteration() {
+        assertTrue(eval("""
+                local t = {}
+                local keyTable = {}
+                local keyFunction = function() end
+                t[1] = "first"
+                t[1.0] = "second"
+                t.string = "s"
+                t[true] = "t"
+                t[false] = "f"
+                t[keyTable] = "table"
+                t[keyFunction] = "function"
+
+                local count = 0
+                local seen = 0
+                for key, value in pairs(t) do
+                    count = count + 1
+                    if t[key] == value then seen = seen + 1 end
+                end
+                t.removed = 1
+                t.removed = nil
+                return t[1] == "second" and t[1.0] == "second" and t.string == "s"
+                    and t[true] == "t" and t[false] == "f" and t[keyTable] == "table"
+                    and t[keyFunction] == "function" and t.removed == nil
+                    and count == 6 and seen == 6
+                """).asBoolean());
+    }
+
+    @Test
     public void testNewIndexMetamethod() {
         // 测试 __newindex
         String code = """

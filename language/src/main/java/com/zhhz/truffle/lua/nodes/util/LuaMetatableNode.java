@@ -12,6 +12,7 @@ import com.oracle.truffle.api.strings.TruffleString;
 import com.zhhz.truffle.lua.LuaException;
 import com.zhhz.truffle.lua.runtime.LuaContext;
 import com.zhhz.truffle.lua.runtime.LuaFunction;
+import com.zhhz.truffle.lua.runtime.LuaNil;
 import com.zhhz.truffle.lua.runtime.LuaTable;
 
 /**
@@ -37,7 +38,7 @@ public abstract class LuaMetatableNode extends Node {
     public abstract Object execute(Object left, Object right, TruffleString eventName);
 
     public Object lookup(Object receiver, TruffleString eventName) {
-        return getMetamethod(receiver, eventName, DynamicObjectLibrary.getUncached());
+        return getMetamethod(receiver, eventName);
     }
 
     /**
@@ -53,7 +54,7 @@ public abstract class LuaMetatableNode extends Node {
 
         // 1. 【查找元方法】
         //    这个查找逻辑本身很复杂，我们把它封装到另一个辅助方法中。
-        Object metamethod = findMetamethod(left, right, eventName, objLib);
+        Object metamethod = findMetamethod(left, right, eventName);
 
         // 2. 【检查并调用】
         if (metamethod instanceof LuaFunction) {
@@ -78,15 +79,15 @@ public abstract class LuaMetatableNode extends Node {
     /**
      * 辅助方法，按照 Lua 规则查找二元元方法。
      */
-    private Object findMetamethod(Object o1, Object o2, TruffleString eventName, DynamicObjectLibrary objLib) {
+    private Object findMetamethod(Object o1, Object o2, TruffleString eventName) {
         // 尝试从第一个操作数获取元方法
-        Object metamethod1 = getMetamethod(o1, eventName, objLib);
+        Object metamethod1 = getMetamethod(o1, eventName);
         if (metamethod1 != null) {
             return metamethod1;
         }
 
         // 如果第一个没有，尝试从第二个操作数获取
-        return getMetamethod(o2, eventName, objLib);
+        return getMetamethod(o2, eventName);
 
         // 都找不到
     }
@@ -94,7 +95,7 @@ public abstract class LuaMetatableNode extends Node {
     /**
      * 辅助方法，从【单个】对象中获取指定的元方法。
      */
-    private Object getMetamethod(Object o, TruffleString eventName, DynamicObjectLibrary objLib) {
+    private Object getMetamethod(Object o, TruffleString eventName) {
         if (o == null) return null;
 
         LuaTable metatable = LuaContext.get(this).getEffectiveMetatable(o);
@@ -104,6 +105,7 @@ public abstract class LuaMetatableNode extends Node {
         }
 
         // 从元表中读取对应的字段
-        return objLib.getOrDefault(metatable, eventName, null);
+        Object value = metatable.rawget(eventName);
+        return value == LuaNil.SINGLETON ? null : value;
     }
 }

@@ -177,7 +177,7 @@ public final class LuaTypesUtil {
         // 第 2 层：loaded[modName][key] == function
         Object modName = LuaNil.SINGLETON;
         while (true) {
-            modName = loaded.nextKey(modName, lib);
+            modName = loaded.nextKey(modName);
             if (modName == null || modName == LuaNil.SINGLETON) {
                 break;
             }
@@ -188,7 +188,7 @@ public final class LuaTypesUtil {
             if (module instanceof com.zhhz.truffle.lua.runtime.LuaTable moduleTable) {
                 Object key = LuaNil.SINGLETON;
                 while (true) {
-                    key = moduleTable.nextKey(key, lib);
+                    key = moduleTable.nextKey(key);
                     if (key == null || key == LuaNil.SINGLETON) {
                         break;
                     }

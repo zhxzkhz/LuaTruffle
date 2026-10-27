@@ -79,10 +79,28 @@ public final class LuaTable extends LuaValue {
     // 遍历缓存：缓存形状对应的哈希键数组及 (键 -> 位置) 索引，避免 next 每次
     // 重建键数组并做 O(n) 线性查找，导致 pairs 遍历整体退化为 O(n^2)。
     // 当 shape 身份改变（哈希部分结构变化）时失效重建。
-    private Shape cachedHashShape;
     private Object[] cachedHashKeyArray;
     private java.util.HashMap<Object, Integer> cachedHashKeyIndex;
     private List<WeakKeyRef> cachedWeakKeys;
+
+    /**
+     * 哈希部分：独立 HashMap。
+     * <p>
+     * 之前每个字段都存成 DynamicObject 的 property——每次写入新键都触发 Shape 转换，
+     * 字段集各异的表（游戏代码的对象模拟）产生海量 Shape 链，令所有表访问点
+     * megamorphic、已编译代码反复失效（deopt churn），全优化层永远无法落地。
+     * 迁移后所有表终生共享同一个根 Shape，表访问点保持单态。
+     */
+    private LuaTableHash hashPart;
+
+    /** {@code hashPart.modCount()} 的快照，供 next 的键数组缓存判断失效用。 */
+    private int cachedHashModCount = -1;
+
+    /**
+     * {@code __index} 字段的变更计数。索引节点的元表内联缓存用它判断缓存是否仍然有效；
+     * 只在该表作为元表且 {@code __index} 被写入时递增，避免普通字段写入使缓存失效。
+     */
+    private int indexVersion;
 
     /**
      * 创建一个新的、空的 LuaTable。
@@ -136,20 +154,26 @@ public final class LuaTable extends LuaValue {
             key = (long) arrayIndex;
         }
 
-        // --- 2. 回退路径：作为哈希/属性读取 ---
+        // --- 2. 回退路径：作为哈希部分读取 ---
 
         // 如果键不是一个有效的数组索引，或者索引越界，
-        // 我们就在内部的 DynamicObject (properties) 中查找它。
+        // 我们就在内部 HashMap（哈希部分）中查找它。
         Object normalizedKey = normalizeHashKey(key);
         if (this.weakKeys && isCollectableKey(normalizedKey)) {
             return weakKeyGet(normalizedKey);
         }
-        // objLib.getOrDefault 是一个高性能的操作，它利用了 Truffle 的 Shape 优化。
-        return unwrapWeak(objLib.getOrDefault(this, normalizedKey, LuaNil.SINGLETON));
+        return this.hashPart == null
+                ? LuaNil.SINGLETON
+                : unwrapWeak(this.hashPart.getOrDefault(normalizedKey, LuaNil.SINGLETON));
     }
 
     public Object rawget(Object key) {
         return rawget(key,DynamicObjectLibrary.getUncached());
+    }
+
+    /** 元表的 {@code __index} 内容版本；索引内联缓存用。 */
+    public int getIndexVersion() {
+        return indexVersion;
     }
 
     public Object rawget(long key) {
@@ -170,9 +194,15 @@ public final class LuaTable extends LuaValue {
         }
         int arrayIndex = toArrayIndex(key);
         Object normalizedKey = normalizePropertyKey(key, arrayIndex);
+        if (normalizedKey == LuaMetatables.__INDEX || LuaMetatables.__INDEX.equals(normalizedKey)) {
+            indexVersion++;
+        }
         if (arrayIndex > 0 && shouldUseArrayPart(arrayIndex)) {
             arrayRawSet(arrayIndex, value);
-            objLib.removeKey(this, normalizedKey);
+            // 键从哈希部分迁往数组部分：移除旧条目（键集变化）
+            if (this.hashPart != null) {
+                this.hashPart.remove(normalizedKey);
+            }
             return;
         }
         if (value == LuaNil.SINGLETON) {
@@ -180,13 +210,16 @@ public final class LuaTable extends LuaValue {
             // 以便在遍历过程中删除当前键后 next 仍能定位后续键。若键不存在则不创建。
             if (this.weakKeys && isCollectableKey(normalizedKey)) {
                 weakKeySetNil(normalizedKey);
-            } else if (objLib.containsKey(this, normalizedKey)) {
-                objLib.put(this, normalizedKey, LuaNil.SINGLETON);
+            } else if (this.hashPart != null && this.hashPart.containsKey(normalizedKey)) {
+                this.hashPart.put(normalizedKey, LuaNil.SINGLETON);
             }
         } else if (this.weakKeys && isCollectableKey(normalizedKey)) {
             weakKeyStore(normalizedKey, value);
         } else {
-            objLib.put(this, normalizedKey, weakValues ? wrapWeakValue(value) : value);
+            if (this.hashPart == null) {
+                this.hashPart = new LuaTableHash();
+            }
+            this.hashPart.put(normalizedKey, weakValues ? wrapWeakValue(value) : value);
         }
     }
 
@@ -259,36 +292,36 @@ public final class LuaTable extends LuaValue {
     // 已存在的成员可修改，不存在的成员可插入；二者互斥是 interop 的契约。
     @ExportMessage
     boolean isMemberModifiable(String member,
-                               @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode,
-                               @CachedLibrary("this") DynamicObjectLibrary objLib) {
-        return objLib.containsKey(this, fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
+                               @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode) {
+        return this.hashPart != null
+                && this.hashPart.containsKey(fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
     }
 
     @ExportMessage
     boolean isMemberInsertable(String member,
-                               @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode,
-                               @CachedLibrary("this") DynamicObjectLibrary objLib) {
-        return !objLib.containsKey(this, fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
+                               @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode) {
+        return this.hashPart == null
+                || !this.hashPart.containsKey(fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
     }
 
     @ExportMessage
-    Object getMembers(boolean includeInternal, @CachedLibrary("this") DynamicObjectLibrary objLib) {
-        return getMembersBoundary(objLib);
+    Object getMembers(boolean includeInternal) {
+        return getMembersBoundary();
     }
 
     @ExportMessage
     boolean isMemberReadable(String member,
-                             @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode,
-                             @CachedLibrary("this") DynamicObjectLibrary objLib) {
-        return objLib.containsKey(this, fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
+                             @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode) {
+        return this.hashPart != null
+                && this.hashPart.containsKey(fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
     }
 
     @ExportMessage
     Object readMember(String member,
-                      @Cached(value = "create()", neverDefault = true) LuaCoerceToIntegerNode coerceNode,
-                      @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode,
-                      @CachedLibrary("this") DynamicObjectLibrary objLib) throws UnknownIdentifierException {
-        Object value = objLib.getOrDefault(this, fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING), null);
+                      @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode) throws UnknownIdentifierException {
+        Object value = this.hashPart == null
+                ? null
+                : this.hashPart.get(fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING));
         if (value == null) {
             throw UnknownIdentifierException.create(member);
         }
@@ -297,11 +330,16 @@ public final class LuaTable extends LuaValue {
 
     @ExportMessage
     void writeMember(String member, Object value,
-                     @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode,
-                     @CachedLibrary("this") DynamicObjectLibrary objLib) {
+                     @Cached.Shared("fromStr") @Cached TruffleString.FromJavaStringNode fromJavaStringNode) {
 
+        if ("__index".equals(member)) {
+            this.indexVersion++;
+        }
         // 2. 写入（宿主 null 统一存成 Lua nil）
-        objLib.put(this, fromJavaStringNode.execute(member,LuaLanguage.STRING_ENCODING),
+        if (this.hashPart == null) {
+            this.hashPart = new LuaTableHash();
+        }
+        this.hashPart.put(fromJavaStringNode.execute(member, LuaLanguage.STRING_ENCODING),
                 com.zhhz.truffle.lua.nodes.util.LuaTypesUtil.normalizeHostValue(value));
     }
 
@@ -362,13 +400,14 @@ public final class LuaTable extends LuaValue {
 
     @ExportMessage
     @TruffleBoundary
-    long getHashSize(@CachedLibrary("this") DynamicObjectLibrary objLib) {
-        // A simplified version. A correct version would need to handle overlaps.
+    long getHashSize() {
         // 跳过“死键”（值为 nil 的保留键）。
         long size = this.arraySize;
-        for (Object key : objLib.getKeyArray(this)) {
-            if (objLib.getOrDefault(this, key, LuaNil.SINGLETON) != LuaNil.SINGLETON) {
-                size++;
+        if (this.hashPart != null) {
+            for (Object value : this.hashPart.valuesSnapshot()) {
+                if (value != LuaNil.SINGLETON) {
+                    size++;
+                }
             }
         }
         if (this.weakKeyPart != null) {
@@ -383,25 +422,25 @@ public final class LuaTable extends LuaValue {
     }
 
     @ExportMessage
-    boolean isHashEntryReadable(Object key, @CachedLibrary("this") DynamicObjectLibrary objLib) {
-        Object value = rawget(key, objLib);
-        return value != LuaNil.SINGLETON;
+    boolean isHashEntryReadable(Object key) {
+        return rawget(key) != LuaNil.SINGLETON;
     }
 
     @ExportMessage
-    Object readHashValue(Object key, @CachedLibrary("this") DynamicObjectLibrary objLib){
-        return rawget(key, objLib);
+    Object readHashValue(Object key) {
+        return rawget(key);
     }
 
     @ExportMessage
     @TruffleBoundary
-    Object getHashEntriesIterator(@CachedLibrary("this") DynamicObjectLibrary objLib) {
-        Object[] rawHashKeys = objLib.getKeyArray(this);
-        List<Object> liveHashKeys = new ArrayList<>(rawHashKeys.length);
-        for (Object key : rawHashKeys) {
-            Object value = objLib.getOrDefault(this, key, LuaNil.SINGLETON);
-            if (value != LuaNil.SINGLETON && unwrapWeak(value) != LuaNil.SINGLETON) {
-                liveHashKeys.add(key);
+    Object getHashEntriesIterator() {
+        List<Object> liveHashKeys = new ArrayList<>(this.hashPart == null ? 0 : this.hashPart.size());
+        if (this.hashPart != null) {
+            for (Object key : this.hashPart.keysSnapshot()) {
+                Object value = this.hashPart.get(key);
+                if (value != LuaNil.SINGLETON && unwrapWeak(value) != LuaNil.SINGLETON) {
+                    liveHashKeys.add(key);
+                }
             }
         }
         if (this.weakKeyPart != null) {
@@ -524,16 +563,16 @@ public final class LuaTable extends LuaValue {
         boolean newWeakKeys = mode.indexOf('k') >= 0;
 
         if (newWeakKeys != this.weakKeys) {
-            DynamicObjectLibrary objLib = DynamicObjectLibrary.getUncached();
             if (newWeakKeys) {
                 ensureWeakKeyPart();
-                for (Object key : objLib.getKeyArray(this)) {
-                    Object normalized = normalizeHashKey(key);
-                    if (isCollectableKey(normalized)) {
-                        Object value = objLib.getOrDefault(this, key, LuaNil.SINGLETON);
-                        objLib.removeKey(this, key);
-                        if (value != LuaNil.SINGLETON) {
-                            weakKeyPart.put(new WeakKeyRef(normalized, weakKeyQueue), value);
+                if (this.hashPart != null) {
+                    for (Object key : this.hashPart.keysSnapshot()) {
+                        Object normalized = normalizeHashKey(key);
+                        if (isCollectableKey(normalized)) {
+                            Object value = this.hashPart.remove(key);
+                            if (value != null && value != LuaNil.SINGLETON) {
+                                weakKeyPart.put(new WeakKeyRef(normalized, weakKeyQueue), value);
+                            }
                         }
                     }
                 }
@@ -543,7 +582,10 @@ public final class LuaTable extends LuaValue {
                         Object key = entry.getKey().get();
                         Object value = entry.getValue();
                         if (key != null && value != LuaNil.SINGLETON) {
-                            objLib.put(this, key, value);
+                            if (this.hashPart == null) {
+                                this.hashPart = new LuaTableHash();
+                            }
+                            this.hashPart.put(key, value);
                         }
                     }
                     weakKeyPart = null;
@@ -557,18 +599,15 @@ public final class LuaTable extends LuaValue {
         if (newWeakValues == this.weakValues) {
             return;
         }
-        DynamicObjectLibrary objLib = DynamicObjectLibrary.getUncached();
         if (newWeakValues) {
             for (int i = 0; i < arrayPart.length; i++) {
                 if (arrayPart[i] != null && !(arrayPart[i] instanceof WeakReference)) {
                     arrayPart[i] = wrapWeakValue(arrayPart[i]);
                 }
             }
-            for (Object key : objLib.getKeyArray(this)) {
-                Object v = objLib.getOrDefault(this, key, LuaNil.SINGLETON);
-                if (v != LuaNil.SINGLETON && !(v instanceof WeakReference)) {
-                    objLib.put(this, key, wrapWeakValue(v));
-                }
+            if (this.hashPart != null) {
+                this.hashPart.replaceAllValues(v -> v == LuaNil.SINGLETON || v instanceof WeakReference
+                        ? v : wrapWeakValue(v));
             }
             if (weakKeyPart != null) {
                 for (java.util.Map.Entry<WeakKeyRef, Object> entry : weakKeyPart.entrySet()) {
@@ -584,12 +623,14 @@ public final class LuaTable extends LuaValue {
                     arrayPart[i] = ref.get();
                 }
             }
-            for (Object key : objLib.getKeyArray(this)) {
-                Object v = objLib.getOrDefault(this, key, LuaNil.SINGLETON);
-                if (v instanceof WeakReference<?> ref) {
-                    Object referent = ref.get();
-                    objLib.put(this, key, referent == null ? LuaNil.SINGLETON : referent);
-                }
+            if (this.hashPart != null) {
+                this.hashPart.replaceAllValues(v -> {
+                    if (v instanceof WeakReference<?> ref) {
+                        Object referent = ref.get();
+                        return referent == null ? LuaNil.SINGLETON : referent;
+                    }
+                    return v;
+                });
             }
             if (weakKeyPart != null) {
                 for (java.util.Map.Entry<WeakKeyRef, Object> entry : weakKeyPart.entrySet()) {
@@ -690,29 +731,29 @@ public final class LuaTable extends LuaValue {
     }
 
     @TruffleBoundary
-    private Object getMembersBoundary(DynamicObjectLibrary objLib) {
-        Object[] hashKeys = objLib.getKeyArray(this);
-        List<Object> allKeys = new ArrayList<>(hashKeys.length);
-        for (Object key : hashKeys) {
-            // 成员协议只接受字符串键；数字键属于数组协议，不能出现在成员列表中。
-            if (!(key instanceof TruffleString) && !(key instanceof LuaString)) {
-                continue;
-            }
-            if (objLib.getOrDefault(this, key, LuaNil.SINGLETON) != LuaNil.SINGLETON) {
-                allKeys.add(key);
+    private Object getMembersBoundary() {
+        List<Object> allKeys = new ArrayList<>(this.hashPart == null ? 0 : this.hashPart.size());
+        if (this.hashPart != null) {
+            for (Object key : this.hashPart.keysSnapshot()) {
+                // 成员协议只接受字符串键；数字键属于数组协议，不能出现在成员列表中。
+                if (!(key instanceof TruffleString) && !(key instanceof LuaString)) {
+                    continue;
+                }
+                if (this.hashPart.get(key) != LuaNil.SINGLETON) {
+                    allKeys.add(key);
+                }
             }
         }
         return new LuaTableKeys(allKeys.toArray());
     }
 
     /**
-     * 【关键实现】在 DynamicObject 中查找下一个键。
+     * 【关键实现】查找下一个键（pairs/next）。
      * @param key 上一个键，如果是 nil，则返回第一个键。
-     * @param objLib 用于操作 DynamicObject 的库。
      * @return 下一个键，如果没有则返回 LuaNil.SINGLETON。
      */
     @TruffleBoundary
-    public Object nextKey(Object key, DynamicObjectLibrary objLib) {
+    public Object nextKey(Object key) {
 
         // --- 状态 1: 遍历的开始 (key 是 nil) ---
         if (key == null || key == LuaNil.SINGLETON) {
@@ -720,7 +761,7 @@ public final class LuaTable extends LuaValue {
             if (arrayKey != LuaNil.SINGLETON) {
                 return arrayKey;
             }
-            Object hashKey = nextLiveHashKey(objLib.getKeyArray(this), 0, objLib);
+            Object hashKey = nextLiveHashKey(0);
             if (hashKey != LuaNil.SINGLETON) {
                 return hashKey;
             }
@@ -734,7 +775,7 @@ public final class LuaTable extends LuaValue {
             if (nextArrayKey != LuaNil.SINGLETON) {
                 return nextArrayKey;
             }
-            Object hashKey = nextLiveHashKey(objLib.getKeyArray(this), 0, objLib);
+            Object hashKey = nextLiveHashKey(0);
             if (hashKey != LuaNil.SINGLETON) {
                 return hashKey;
             }
@@ -743,10 +784,10 @@ public final class LuaTable extends LuaValue {
 
         // --- 状态 3: 当前 key 在哈希部分 ---
         Object normalizedKey = normalizeHashKey(key);
-        Object[] propKeys = cachedHashKeys(objLib);
+        Object[] propKeys = cachedHashKeys();
         Integer index = hashKeyIndexMap(propKeys).get(normalizedKey);
         if (index != null) {
-            Object hashKey = nextLiveHashKey(propKeys, index + 1, objLib);
+            Object hashKey = nextLiveHashKey(index + 1);
             if (hashKey != LuaNil.SINGLETON) {
                 return hashKey;
             }
@@ -806,23 +847,27 @@ public final class LuaTable extends LuaValue {
     }
 
     /**
-     * 返回当前 shape 对应的哈希键数组，按 shape 身份缓存，避免每次 next 都重建数组。
+     * 返回当前哈希键快照，按结构变更计数（hashModCount）缓存。
+     * 快照语义与标准 Lua 的 next 一致：遍历中新增键的行为未定义，但删除当前键
+     * 必须能继续定位——链地址法扩容会改变桶顺序，因此用数组快照遍历。
      */
     @TruffleBoundary
-    private Object[] cachedHashKeys(DynamicObjectLibrary objLib) {
-        Shape shape = this.getShape();
-        if (shape == this.cachedHashShape && this.cachedHashKeyArray != null) {
+    private Object[] cachedHashKeys() {
+        int modCount = this.hashPart == null ? 0 : this.hashPart.modCount();
+        if (this.cachedHashKeyArray != null && this.cachedHashModCount == modCount) {
             return this.cachedHashKeyArray;
         }
-        Object[] propKeys = objLib.getKeyArray(this);
-        this.cachedHashShape = shape;
+        Object[] propKeys = this.hashPart == null
+                ? new Object[0]
+                : this.hashPart.keysSnapshot();
         this.cachedHashKeyArray = propKeys;
         this.cachedHashKeyIndex = null;
+        this.cachedHashModCount = modCount;
         return propKeys;
     }
 
     /**
-     * 返回哈希键数组中每个键的位置索引。结果与键数组一同按 shape 缓存，
+     * 返回哈希键数组中每个键的位置索引。结果与键数组一同按结构变更计数缓存，
      * 使 next 的查找降为 O(1)。
      */
     @TruffleBoundary
@@ -839,19 +884,34 @@ public final class LuaTable extends LuaValue {
     }
 
     /**
-     * 从 {@code from} 起返回第一个值为非 nil 的哈希键，跳过“死键”（值为 nil 的保留键）。
+     * 从快照下标 {@code from} 起返回第一个值为非 nil 的哈希键，跳过“死键”（值为 nil 的保留键）。
      * 死键仅用于在遍历中删除当前键后仍能定位后续键。
      */
-    private Object nextLiveHashKey(Object[] propKeys, int from, DynamicObjectLibrary objLib) {
+    private Object nextLiveHashKey(int from) {
+        Object[] propKeys = cachedHashKeys();
+        if (this.hashPart == null) {
+            return LuaNil.SINGLETON;
+        }
         for (int i = from; i < propKeys.length; i++) {
-            Object value = objLib.getOrDefault(this, propKeys[i], LuaNil.SINGLETON);
-            if (value != LuaNil.SINGLETON && unwrapWeak(value) != LuaNil.SINGLETON) {
+            Object value = this.hashPart.get(propKeys[i]);
+            if (value != null && value != LuaNil.SINGLETON && unwrapWeak(value) != LuaNil.SINGLETON) {
                 return propKeys[i];
             }
         }
         return LuaNil.SINGLETON;
     }
 
+
+    /**
+     * 哈希部分键快照（含死键）。供 JSON 编码等需要遍历原始键集的调用方使用；
+     * 返回新建数组，调用方可安全修改表。
+     */
+    @TruffleBoundary
+    public Object[] hashKeysSnapshot() {
+        return this.hashPart == null
+                ? new Object[0]
+                : this.hashPart.keysSnapshot();
+    }
 
     // 检查本表作为“被设置对象的元表”时是否带有 __metatable 保护字段
     @TruffleBoundary

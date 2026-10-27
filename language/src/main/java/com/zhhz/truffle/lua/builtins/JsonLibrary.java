@@ -154,7 +154,7 @@ public final class JsonLibrary {
             values.add(value);
         }
         // 2) 哈希部分
-        Object[] keys = com.oracle.truffle.api.object.DynamicObjectLibrary.getUncached().getKeyArray(table);
+        Object[] keys = table.hashKeysSnapshot();
         for (Object key : keys) {
             if (table.rawget(key) == LuaNil.SINGLETON) {
                 continue; // 跳过“死键”（值为 nil 的保留键）

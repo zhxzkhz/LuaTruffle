@@ -87,6 +87,6 @@ public final class LuaCloseSlotNode extends LuaStatementNode {
         if (metatable == null) {
             return null;
         }
-        return DynamicObjectLibrary.getUncached().getOrDefault(metatable, LuaMetatables.__CLOSE, null);
+        return metatable.rawget(LuaMetatables.__CLOSE);
     }
 }
