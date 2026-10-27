@@ -6,6 +6,7 @@ import com.oracle.truffle.api.frame.FrameDescriptor;
 import com.oracle.truffle.api.source.Source;
 import com.oracle.truffle.api.source.SourceSection;
 import com.oracle.truffle.api.strings.TruffleString;
+import com.zhhz.truffle.lua.LuaDiagnostics;
 import com.zhhz.truffle.lua.LuaLanguage;
 import com.zhhz.truffle.lua.nodes.LuaAstRootNode;
 import com.zhhz.truffle.lua.nodes.LuaExpressionNode;
@@ -18,11 +19,7 @@ import com.zhhz.truffle.lua.nodes.expression.binary.*;
 import com.zhhz.truffle.lua.nodes.expression.literals.*;
 import com.zhhz.truffle.lua.nodes.expression.logical.*;
 import com.zhhz.truffle.lua.nodes.util.LuaUnboxNodeGen;
-import org.antlr.v4.runtime.BaseErrorListener;
-import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.ParserRuleContext;
-import org.antlr.v4.runtime.RecognitionException;
-import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.TerminalNode;
 
@@ -39,20 +36,6 @@ public class LuaNodeParser extends LuaBaseParser {
      * 行号和所有语法细节完全一致，快速路径的收益也微乎其微。
      */
     private static final int LITERAL_CHUNK_MIN_LENGTH = 1 << 20;
-
-    /** 快速路径允许的最大嵌套层数，超过后回退到完整解析器（由它报告 C levels 错误）。 */
-    private static final int LITERAL_CHUNK_MAX_DEPTH = 200;
-
-    /** 快速路径放弃时抛出；不建栈、不填充，仅用作控制流。 */
-    private static final LiteralChunkBailout LITERAL_CHUNK_BAILOUT = new LiteralChunkBailout();
-
-    private static final BaseErrorListener LITERAL_CHUNK_ERROR_LISTENER = new BaseErrorListener() {
-        @Override
-        public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
-                                int charPositionInLine, String msg, RecognitionException e) {
-            throw LITERAL_CHUNK_BAILOUT;
-        }
-    };
 
     public static RootCallTarget parseRootLua(LuaLanguage language, Source source) {
         LuaNodeParser visitor = new LuaNodeParser(language, source);
@@ -84,15 +67,15 @@ public class LuaNodeParser extends LuaBaseParser {
     /**
      * 纯数据表 chunk 的快速路径：{@code return { ... }} 且所有字段都是字面量。
      *
-     * <p>大型配置表（本项目里 8 个文件合计 82MB）占启动解析的绝大部分时间。它们没有任何
+     * <p>大型配置表（本项目里十余个文件合计 80MB+）占启动解析的绝大部分时间。它们没有任何
      * 代码，只是嵌套的字面量表；完整 ANTLR 语法分析、AST visitor 和字节码编译都是纯开销。
-     * 这里复用同一个 {@link LuaLexer}（保证词法、字符串转义和行号语义与完整解析一致），
-     * 但直接扫描 token 生成紧凑的 {@link LuaTableLiteralNode.TableData}，跳过语法树、
-     * AST 节点与 Proto。
+     * 这里用 {@link LuaLiteralChunkScanner} 线性扫描源码，直接生成紧凑的
+     * {@link LuaTableLiteralNode.TableData}，跳过语法树、AST 节点与 Proto。字符串转义和
+     * 数字语义复用完整解析器的实现，扫描器只负责确定 token 边界。
      *
-     * <p>任何超出“字面量表”范围的 token（变量、函数调用、运算符等）都会让本方法返回
-     * {@code null}，由调用方回退到完整解析器。因此这里不需要复刻完整的 Lua 语法，
-     * 也不会改变任何脚本的语义或错误信息。
+     * <p>任何超出“字面量表”范围的语法（变量、函数调用、运算符等）都会让扫描器抛出
+     * {@link LuaLiteralChunkScanner.Bailout}，由本方法返回 {@code null}，调用方回退到
+     * 完整解析器。因此这里不需要复刻完整的 Lua 语法，也不会改变任何脚本的语义或错误信息。
      *
      * @return 快速路径构建的 chunk 入口；不适用时返回 {@code null}
      */
@@ -101,43 +84,23 @@ public class LuaNodeParser extends LuaBaseParser {
             return null;
         }
 
-        String characters = textForParsing(source);
-        LuaLexer lexer = new LuaLexer(CharStreams.fromString(characters));
-        lexer.removeErrorListeners();
-        lexer.addErrorListener(LITERAL_CHUNK_ERROR_LISTENER);
-
-        LuaTableLiteralNode.TableData data;
-        Token returnToken;
+        LuaLiteralChunkScanner.Result result;
         try {
-            returnToken = nextSignificant(lexer);
-            if (returnToken.getType() != LuaLexer.RETURN) {
-                return null;
-            }
-            if (nextSignificant(lexer).getType() != LuaLexer.OCU) {
-                return null;
-            }
-            data = parseLiteralTable(lexer, characters, 0);
-
-            Token trailing = nextSignificant(lexer);
-            if (trailing.getType() == LuaLexer.SEMI) {
-                trailing = nextSignificant(lexer);
-            }
-            if (trailing.getType() != Token.EOF) {
-                return null;
-            }
-        } catch (LiteralChunkBailout e) {
+            result = new LuaLiteralChunkScanner(this, textForParsing(source)).scan();
+        } catch (LuaLiteralChunkScanner.Bailout e) {
             return null;
         }
+        LuaDiagnostics.LITERAL_FAST_PATH_CHUNKS.incrementAndGet();
 
         enterMain();
-        int chunkStart = returnToken.getStartIndex();
+        int chunkStart = result.returnStart();
         int chunkLength = Math.max(source.getLength() - chunkStart, 1);
-        LuaTableLiteralNode tableNode = new LuaTableLiteralNode(data);
+        LuaTableLiteralNode tableNode = new LuaTableLiteralNode(result.data());
         tableNode.setSourceSection(chunkStart, chunkLength);
         tableNode.addExpressionTag();
         LuaReturnNode returnNode = new LuaReturnNode(new LuaExpressionNode[]{ tableNode });
         returnNode.setSourceSection(chunkStart, chunkLength);
-        returnNode.setSourceLine(returnToken.getLine());
+        returnNode.setSourceLine(result.returnLine());
         returnNode.addStatementTag();
         LuaStatementNode block = new LuaBlockNode(new LuaStatementNode[]{ returnNode });
         block = prependEnvironmentPrologue(block);
@@ -155,122 +118,10 @@ public class LuaNodeParser extends LuaBaseParser {
     }
 
     /**
-     * 扫描一个 {@code { ... }} 字面量表。调用时左花括号已被消费，返回时右花括号已被消费。
-     */
-    private LuaTableLiteralNode.TableData parseLiteralTable(LuaLexer lexer, String characters, int depth) {
-        if (depth > LITERAL_CHUNK_MAX_DEPTH) {
-            throw LITERAL_CHUNK_BAILOUT;
-        }
-
-        LuaTableLiteralNode.TableData data = new LuaTableLiteralNode.TableData();
-        Token token = nextSignificant(lexer);
-        if (token.getType() == LuaLexer.CCU) {
-            return data;
-        }
-
-        while (true) {
-            switch (token.getType()) {
-                case LuaLexer.OB -> {
-                    // [key] = value
-                    Object key = parseLiteralValue(lexer, characters, depth + 1);
-                    if (key == com.zhhz.truffle.lua.runtime.LuaNil.SINGLETON) {
-                        // 标准 Lua 在运行期报 "table index is nil"，交给完整解析器保持错误一致。
-                        throw LITERAL_CHUNK_BAILOUT;
-                    }
-                    expectToken(lexer, LuaLexer.CB);
-                    expectToken(lexer, LuaLexer.EQ);
-                    data.addHash(key, parseLiteralValue(lexer, characters, depth + 1));
-                }
-                case LuaLexer.NAME -> {
-                    // NAME = value，等价于 ["NAME"] = value
-                    TruffleString key = asTruffleString(token);
-                    expectToken(lexer, LuaLexer.EQ);
-                    data.addHash(key, parseLiteralValue(lexer, characters, depth + 1));
-                }
-                default -> data.addArray(parseLiteralValueFromToken(lexer, characters, token, depth + 1));
-            }
-
-            token = nextSignificant(lexer);
-            if (token.getType() == LuaLexer.CCU) {
-                return data;
-            }
-            if (token.getType() != LuaLexer.COMMA && token.getType() != LuaLexer.SEMI) {
-                throw LITERAL_CHUNK_BAILOUT;
-            }
-            token = nextSignificant(lexer);
-            if (token.getType() == LuaLexer.CCU) {
-                // 允许末尾多余的分隔符
-                return data;
-            }
-        }
-    }
-
-    private Object parseLiteralValue(LuaLexer lexer, String characters, int depth) {
-        return parseLiteralValueFromToken(lexer, characters, nextSignificant(lexer), depth);
-    }
-
-    private Object parseLiteralValueFromToken(LuaLexer lexer, String characters, Token token, int depth) {
-        switch (token.getType()) {
-            case LuaLexer.NIL:
-                return com.zhhz.truffle.lua.runtime.LuaNil.SINGLETON;
-            case LuaLexer.TRUE:
-                return Boolean.TRUE;
-            case LuaLexer.FALSE:
-                return Boolean.FALSE;
-            case LuaLexer.INT:
-            case LuaLexer.HEX:
-            case LuaLexer.FLOAT:
-            case LuaLexer.HEX_FLOAT:
-                return literalNumberValue(characters, token.getStartIndex(), token.getStopIndex());
-            case LuaLexer.MINUS: {
-                Token number = nextSignificant(lexer);
-                switch (number.getType()) {
-                    case LuaLexer.INT:
-                    case LuaLexer.HEX:
-                    case LuaLexer.FLOAT:
-                    case LuaLexer.HEX_FLOAT:
-                        return negateLiteralNumber(
-                                literalNumberValue(characters, number.getStartIndex(), number.getStopIndex()));
-                    default:
-                        throw LITERAL_CHUNK_BAILOUT;
-                }
-            }
-            case LuaLexer.NORMALSTRING:
-            case LuaLexer.CHARSTRING:
-                return unescapeLuaString(asTruffleString(token, true).toJavaStringUncached(), token);
-            case LuaLexer.LONGSTRING:
-                return parseLuaLongString(token.getText());
-            case LuaLexer.OCU:
-                return parseLiteralTable(lexer, characters, depth);
-            default:
-                throw LITERAL_CHUNK_BAILOUT;
-        }
-    }
-
-    private static void expectToken(LuaLexer lexer, int expectedType) {
-        if (nextSignificant(lexer).getType() != expectedType) {
-            throw LITERAL_CHUNK_BAILOUT;
-        }
-    }
-
-    /**
-     * 返回下一个默认通道 token。直接驱动 {@link LuaLexer}（不经过
-     * {@code CommonTokenStream}）时必须自行跳过空白、注释、换行与 shebang
-     * 等隐藏通道 token。
-     */
-    private static Token nextSignificant(LuaLexer lexer) {
-        Token token;
-        do {
-            token = lexer.nextToken();
-        } while (token.getType() != Token.EOF && token.getChannel() != Token.DEFAULT_CHANNEL);
-        return token;
-    }
-
-    /**
      * 解析数字字面量，语义与 {@code LuaExpressionVisitor#visitExpNumber} 完全一致，
      * 但直接读取源字符区间，避免为每个数字分配 {@code String}。
      */
-    private static Object literalNumberValue(String text, int start, int stop) {
+    static Object literalNumberValue(String text, int start, int stop) {
         int length = stop - start + 1;
         boolean isHex = length > 2 && text.charAt(start) == '0'
                 && (text.charAt(start + 1) == 'x' || text.charAt(start + 1) == 'X');
@@ -328,18 +179,16 @@ public class LuaNodeParser extends LuaBaseParser {
     }
 
     /** 一元负号。Java 与 Lua 的 64 位整数取负都按二进制补码环绕。 */
-    private static Object negateLiteralNumber(Object value) {
+    static Object negateLiteralNumber(Object value) {
         if (value instanceof Long l) {
             return -l;
         }
         return -(Double) value;
     }
 
-    /** 快速路径内部的控制流异常；不会暴露给调用方。 */
-    private static final class LiteralChunkBailout extends RuntimeException {
-        LiteralChunkBailout() {
-            super(null, null, false, false);
-        }
+    /** 按源字符区间取子串，供快速扫描器构造字符串字面量使用。 */
+    TruffleString asTruffleString(int start, int stop) {
+        return sourceString.substringUncached(start, stop - start + 1, LuaLanguage.STRING_ENCODING, true);
     }
 
     /**
@@ -2275,7 +2124,7 @@ public class LuaNodeParser extends LuaBaseParser {
     }
 
     @TruffleBoundary
-    private static TruffleString parseLuaLongString(String rawString) {
+    static TruffleString parseLuaLongString(String rawString) {
         int equalsCount = 0;
         while (1 + equalsCount < rawString.length() && rawString.charAt(1 + equalsCount) == '=') {
             equalsCount++;
@@ -2328,7 +2177,7 @@ public class LuaNodeParser extends LuaBaseParser {
     }
 
     @TruffleBoundary
-    private TruffleString unescapeLuaString(String rawString, Token token) {
+    TruffleString unescapeLuaString(String rawString, Token token) {
         // Lua 字符串字面量是字节序列。文件型 Source 以 Latin-1 (ISO-8859-1) 读入，
         // 每个 Java 字符（码元）对应一个源字节；按 Latin-1 编码回字节可无损保留
         // 所有 0-255 范围的字节，包括 \ddd 等转义产生的高位字节。

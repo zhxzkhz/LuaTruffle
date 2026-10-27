@@ -1,5 +1,6 @@
 package com.zhhz.truffle.lua.test;
 
+import com.zhhz.truffle.lua.LuaDiagnostics;
 import org.graalvm.polyglot.Value;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -73,6 +74,151 @@ class LuaLiteralChunkFastPathTest extends AbstractLuaTest {
             String message = result.getArrayElement(1).asString();
             assertTrue(message.contains("broken.lua"), message);
         }
+    }
+
+    @Test
+    void trickyLiteralsMatchFullParser() throws IOException {
+        Path file = tempDir.resolve("tricky.lua");
+        Files.writeString(file, trickyLiteralData());
+
+        long before = LuaDiagnostics.LITERAL_FAST_PATH_CHUNKS.get();
+        try (var context = newContextBuilder("lua").build()) {
+            Value result = context.eval("lua", """
+                    local path = [[%s]]
+                    local handle = assert(io.open(path, "rb"))
+                    local text = handle:read("a")
+                    handle:close()
+
+                    -- dofile 走文件型 Source（快速路径）；load 走字符串 Source（完整解析器）。
+                    local fast = dofile(path)
+                    local slow = assert(load(text, "=reference"))()
+
+                    local function same(x, y, where)
+                      if type(x) ~= type(y) then
+                        return false, where .. ": type " .. type(x) .. " vs " .. type(y)
+                      end
+                      if type(x) == "table" then
+                        local nx, ny = 0, 0
+                        for k, v in pairs(x) do
+                          nx = nx + 1
+                          if y[k] == nil then
+                            return false, where .. ": missing key " .. tostring(k)
+                          end
+                          local ok, why = same(v, y[k], where .. "." .. tostring(k))
+                          if not ok then return false, why end
+                        end
+                        for _ in pairs(y) do ny = ny + 1 end
+                        if nx ~= ny then
+                          return false, where .. ": size " .. nx .. " vs " .. ny
+                        end
+                        return true
+                      end
+                      if type(x) == "number" and math.type
+                              and math.type(x) ~= math.type(y) then
+                        return false, where .. ": number subtype "
+                                .. math.type(x) .. " vs " .. math.type(y)
+                      end
+                      if x ~= y then
+                        return false, where .. ": " .. tostring(x) .. " vs " .. tostring(y)
+                      end
+                      return true
+                    end
+
+                    local ok, why = same(fast, slow, "root")
+                    return ok, why or ""
+                    """.formatted(file));
+            assertTrue(result.getArrayElement(0).asBoolean(), () -> result.getArrayElement(1).asString());
+        }
+        assertTrue(LuaDiagnostics.LITERAL_FAST_PATH_CHUNKS.get() > before,
+                "tricky literal file should take the fast path");
+    }
+
+    @Test
+    void malformedNumberAfterLiteralFallsBackToFullParser() throws IOException {
+        Path file = tempDir.resolve("badnumber.lua");
+        Files.writeString(file, "return {\n  bad = { 1..2 },\n" + fillerRows(20000) + "}\n");
+
+        assertLargeFileIsRejected(file);
+    }
+
+    @Test
+    void continueKeywordFallsBackToFullParser() throws IOException {
+        Path file = tempDir.resolve("continue.lua");
+        Files.writeString(file, "return {\n  continue = 1,\n" + fillerRows(20000) + "}\n");
+
+        assertLargeFileIsRejected(file);
+    }
+
+    private void assertLargeFileIsRejected(Path file) {
+        try (var context = newContextBuilder("lua").build()) {
+            Value result = context.eval("lua", """
+                    local ok, err = pcall(dofile, [[%s]])
+                    return ok, err
+                    """.formatted(file));
+            assertFalse(result.getArrayElement(0).asBoolean());
+            assertTrue(result.getArrayElement(1).asString().contains(file.getFileName().toString()));
+        }
+    }
+
+    private static String trickyLiteralData() {
+        StringBuilder sb = new StringBuilder(1_400_000);
+        sb.append("#!/usr/bin/env lua\n");
+        sb.append("-- short comment before the table\n");
+        sb.append("return {\n");
+        sb.append("  [1] = 'hash-one',\n");
+        sb.append("  order = { [1] = 2, 1 },\n");
+        sb.append("  nilhole = { nil, 'second', nil, 'fourth' },\n");
+        sb.append("  bools = { true, false, [true] = 'T', [false] = 'F' },\n");
+        sb.append("  nums = {\n");
+        sb.append("    0, -0, 42, -42, 3.5, -3.5, .5, 1e3, 1E-3, 0x10, 0xFF, -0x2A,\n");
+        sb.append("    0x1p4, 0x1.8p1, 0x.8p0, 0x1e2, 9223372036854775807,\n");
+        sb.append("    9223372036854775808, -9223372036854775808, 0xFFFFFFFFFFFFFFFF,\n");
+        sb.append("    0x7FFFFFFFFFFFFFFF, 1., 1.e2, 0x1P+3, 0x1p-2,\n");
+        sb.append("  },\n");
+        sb.append("  strs = {\n");
+        sb.append("    'plain',\n");
+        sb.append("    'single',\n");
+        sb.append("    \"esc\\a\\b\\f\\n\\r\\t\\v\\\\\\\"\\'\\65\\x42\\u{43}\",\n");
+        sb.append("    \"cont\\\r\nline\",\n");
+        sb.append("    \"skip\\z\r\n       ws\",\n");
+        sb.append("    [[long basic]],\n");
+        sb.append("    [==[long with ]=] and ]] inside]==],\n");
+        sb.append("    [=[\nline1\nline2]=],\n");
+        sb.append("    \"high\\255\\0byte\",\n");
+        sb.append("    \"\",\n");
+        sb.append("  },\n");
+        sb.append("  [ [[long key]] ] = 'long-key-value',\n");
+        sb.append("  ['quoted key'] = 1,\n");
+        sb.append("  name = { nested = { deeper = { value = 'deep' } } },\n");
+        sb.append("  [2] = 'hash-two',\n");
+        sb.append("  semis = { 1; 2; 3, },\n");
+        sb.append("  trailing = { 1, 2, 3, },\n");
+        sb.append("  --[==[ long comment\n  with ]=] inside\n  ]==]\n");
+        sb.append("  afterComment = true,\n");
+
+        sb.append("  bigString = [====[\n");
+        for (int i = 0; i < 20000; i++) {
+            sb.append("row").append(i);
+            switch (i % 3) {
+                case 0 -> sb.append("\r\n");
+                case 1 -> sb.append('\n');
+                default -> sb.append('\r');
+            }
+        }
+        sb.append("]====],\n");
+
+        sb.append("  --[==[\n");
+        for (int i = 0; i < 1000; i++) {
+            sb.append("  long comment line ").append(i).append('\n');
+        }
+        sb.append("  ]==]\n");
+
+        String paddingLine = "--" + "x".repeat(96) + "\n";
+        for (int i = 0; i < 11000; i++) {
+            sb.append(paddingLine);
+        }
+        sb.append("}\n");
+        return sb.toString();
     }
 
     private static String literalData(int rows) {
