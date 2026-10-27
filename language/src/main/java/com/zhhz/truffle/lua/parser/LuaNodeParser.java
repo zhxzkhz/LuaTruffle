@@ -30,7 +30,7 @@ public class LuaNodeParser extends LuaBaseParser {
 
     public static RootCallTarget parseRootLua(LuaLanguage language, Source source) {
         LuaNodeParser visitor = new LuaNodeParser(language, source);
-        LuaParser.LualanguageContext tree = parseLuaImpl(source, visitor);
+        parseLuaImpl(source, visitor);
 
         final int functionStartPos = 0;
         final int functionLength = Math.max(source.getLength(), 0);
@@ -44,43 +44,32 @@ public class LuaNodeParser extends LuaBaseParser {
         rootNode.setChunk(true);
         rootNode.insert(rootBlock);
 
-        attachBytecodeProtos(source, tree, rootNode);
+        attachLazyProtos(source, rootNode);
 
         return rootNode.getCallTarget();
     }
 
     /**
-     * 为源码函数附加字节码 {@link Proto}，仅用于 {@code string.dump}。
+     * 为源码函数登记按需编译的字节码 {@link com.zhhz.truffle.lua.bytecode.Proto}，
+     * 仅用于 {@code string.dump} 与 {@code debug.*} 的静态信息查询。
      *
-     * <p>做法：复用 AST 解析所用同一棵 ANTLR CST，直接编译出 Proto 树（避免重复词法/语法
-     * 分析，并保证与 AST 使用完全一致的字节模型文本与行号）；再对 AST 做前序 DFS 收集
-     * {@link LuaFunctionLiteralNode}（顺序与 Proto 树的前序一致，因为函数字面量是嵌套的，
-     * 前序即「外层先于内层、兄弟按源码顺序」）。若数量匹配，逐个把对应子树 Proto 挂到其
-     * RootNode 上；主 chunk 的 Proto 挂到根节点。
+     * <p>与旧实现的区别：这里不再立即用 CST 编译整棵 Proto 树，而是记录源码位置与
+     * 该函数在 chunk 前序遍历中的下标；第一次查询时才重新解析编译并缓存。绝大多数
+     * 脚本永远不会调用 {@code string.dump}，因此省掉了整整一遍字节码编译。
      */
-    private static void attachBytecodeProtos(Source source, LuaParser.LualanguageContext tree, LuaRootNode rootNode) {
-        try {
-            com.zhhz.truffle.lua.bytecode.Proto mainProto =
-                    com.zhhz.truffle.lua.bytecode.LuaCompiler.compile(tree, source.getName());
-            rootNode.setProto(mainProto);
+    private static void attachLazyProtos(Source source, LuaRootNode rootNode) {
+        com.zhhz.truffle.lua.bytecode.LazyProtos lazy =
+                new com.zhhz.truffle.lua.bytecode.LazyProtos(source.getName(),
+                        () -> textForParsing(source));
+        rootNode.setLazyProto(lazy, 0);
 
-            List<LuaFunctionLiteralNode> literals = new ArrayList<>();
-            collectFunctionLiterals(rootNode, literals);
-
-            List<com.zhhz.truffle.lua.bytecode.Proto> protos = new ArrayList<>();
-            collectProtos(mainProto, protos);
-
-            if (literals.size() != protos.size() - 1) {
-                return;
+        List<LuaFunctionLiteralNode> literals = new ArrayList<>();
+        collectFunctionLiterals(rootNode, literals);
+        for (int i = 0; i < literals.size(); i++) {
+            RootCallTarget callTarget = literals.get(i).getCallTarget();
+            if (callTarget != null && callTarget.getRootNode() instanceof LuaRootNode literalRoot) {
+                literalRoot.setLazyProto(lazy, i + 1);
             }
-            for (int i = 0; i < literals.size(); i++) {
-                RootCallTarget callTarget = literals.get(i).getCallTarget();
-                if (callTarget != null && callTarget.getRootNode() instanceof LuaRootNode literalRoot) {
-                    literalRoot.setProto(protos.get(i + 1));
-                }
-            }
-        } catch (RuntimeException ignored) {
-            // 附加 Proto 失败不影响正常执行；仅导致 string.dump 不可用。
         }
     }
 
@@ -101,14 +90,6 @@ public class LuaNodeParser extends LuaBaseParser {
             } else {
                 collectFunctionLiterals(child, out);
             }
-        }
-    }
-
-    private static void collectProtos(com.zhhz.truffle.lua.bytecode.Proto proto,
-                                      List<com.zhhz.truffle.lua.bytecode.Proto> out) {
-        out.add(proto);
-        for (com.zhhz.truffle.lua.bytecode.Proto child : proto.p) {
-            collectProtos(child, out);
         }
     }
 

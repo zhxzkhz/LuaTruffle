@@ -106,17 +106,40 @@ public abstract class LuaRootNode extends RootNode {
     }
 
     /**
-     * 该函数对应的字节码原型 (Proto)，由 {@code LuaNodeParser} 在解析后附加，
-     * 仅用于 {@code string.dump} 序列化源码函数。VM 闭包不使用此字段。
+     * 该函数对应的字节码原型 (Proto)，由 {@code LuaNodeParser} 在解析后按需编译，
+     * 仅用于 {@code string.dump} 序列化源码函数与 {@code debug.*} 静态信息查询。
+     * VM 闭包不使用此字段。
      */
-    private com.zhhz.truffle.lua.bytecode.Proto proto;
+    private volatile com.zhhz.truffle.lua.bytecode.Proto proto;
 
+    /** 按需编译 Proto 的来源；为空表示 Proto 已直接提供（或无需 Proto）。 */
+    private com.zhhz.truffle.lua.bytecode.LazyProtos lazyProtos;
+
+    /** 本函数在 chunk 前序遍历 Proto 树中的下标（主 chunk 为 0）。 */
+    private int lazyProtoIndex;
+
+    @com.oracle.truffle.api.CompilerDirectives.TruffleBoundary
     public com.zhhz.truffle.lua.bytecode.Proto getProto() {
-        return proto;
+        com.zhhz.truffle.lua.bytecode.Proto p = proto;
+        if (p == null && lazyProtos != null) {
+            p = lazyProtos.protoAt(lazyProtoIndex);
+            if (p != null) {
+                proto = p;
+            }
+        }
+        return p;
     }
 
     public void setProto(com.zhhz.truffle.lua.bytecode.Proto proto) {
         this.proto = proto;
+        this.lazyProtos = null;
+    }
+
+    /** 登记按需编译来源；{@code index} 为该函数在 chunk 前序遍历中的下标。 */
+    public void setLazyProto(com.zhhz.truffle.lua.bytecode.LazyProtos lazyProtos, int index) {
+        this.lazyProtos = lazyProtos;
+        this.lazyProtoIndex = index;
+        this.proto = null;
     }
 
     public LuaRootNode(LuaLanguage language, FrameDescriptor frameDescriptor, TruffleString name) {

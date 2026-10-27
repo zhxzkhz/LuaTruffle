@@ -47,14 +47,7 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
      * @return 解析得到的语法树根节点，供调用方在需要时复用（例如字节码编译器直接消费同一棵 CST）。
      */
     protected static LuaParser.LualanguageContext parseLuaImpl(Source source, LuaBaseParser visitor) {
-        String characters = toByteModelText(source);
-        if (!characters.isEmpty() && characters.charAt(0) == '\uFEFF') {
-            characters = ' ' + characters.substring(1);
-        } else if (characters.startsWith("\u00EF\u00BB\u00BF")) {
-            // Latin-1 读入的源文件中，UTF-8 BOM (EF BB BF) 呈现为三个 Latin-1 字符，
-            // 与标准 lua 一样跳过；用等宽空格替换以保持源位置不变。
-            characters = "   " + characters.substring(3);
-        }
+        String characters = textForParsing(source);
         LuaLexer lexer = new LuaLexer(CharStreams.fromString(characters));
         CommonTokenStream tokens = newTokenStream(lexer, characters.length());
         LuaParser parser = new LuaParser(tokens);
@@ -77,6 +70,25 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
                             + ": too many C levels (limit is 200) in main function");
         }
         return tree;
+    }
+
+    /**
+     * 解析所用的字节模型文本：在 {@link #toByteModelText(Source)} 基础上按标准
+     * Lua 的方式跳过 BOM（用等宽空格替换，保持源位置不变）。
+     * <p>
+     * 懒编译 Proto（{@code LazyProtos}）必须复用同一份文本，否则重新解析出的
+     * token 位置与行号会和 AST 不一致。
+     */
+    static String textForParsing(Source source) {
+        String characters = toByteModelText(source);
+        if (!characters.isEmpty() && characters.charAt(0) == '\uFEFF') {
+            characters = ' ' + characters.substring(1);
+        } else if (characters.startsWith("\u00EF\u00BB\u00BF")) {
+            // Latin-1 读入的源文件中，UTF-8 BOM (EF BB BF) 呈现为三个 Latin-1 字符，
+            // 与标准 lua 一样跳过；用等宽空格替换以保持源位置不变。
+            characters = "   " + characters.substring(3);
+        }
+        return characters;
     }
 
     /**
