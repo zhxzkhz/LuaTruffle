@@ -6,6 +6,7 @@ import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.TerminalNode;
 
+import com.zhhz.truffle.lua.parser.LuaBaseParser;
 import com.zhhz.truffle.lua.parser.LuaLexer;
 import com.zhhz.truffle.lua.parser.LuaParser;
 
@@ -56,7 +57,7 @@ public final class LuaCompiler {
     public static Proto compile(String source, String sourceName) {
         LuaLexer lexer = new LuaLexer(CharStreams.fromString(source));
         lexer.removeErrorListeners();
-        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        CommonTokenStream tokens = LuaBaseParser.newTokenStream(lexer, source.length());
         LuaParser parser = new LuaParser(tokens);
         parser.removeErrorListeners();
         LuaCompiler c = new LuaCompiler(sourceName);

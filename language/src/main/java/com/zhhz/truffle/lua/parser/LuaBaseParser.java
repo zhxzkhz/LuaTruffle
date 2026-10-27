@@ -24,6 +24,24 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
     protected TokenStream tokenStream;
 
     /**
+     * 按源码长度预分配 token 列表容量。
+     * <p>
+     * ANTLR 的 {@code BufferedTokenStream} 默认从 10 个元素开始倍增，编译大 chunk 时
+     * 反复复制是启动阶段的主要分配之一（JFR: {@code ArrayList.grow} 13%）。
+     * 平均一个 Lua token 约 3 个字符，预分配可以省掉绝大多数扩容复制。
+     */
+    public static CommonTokenStream newTokenStream(LuaLexer lexer, int sourceLength) {
+        return new PreallocatedTokenStream(lexer, Math.max(64, sourceLength / 3 + 16));
+    }
+
+    private static final class PreallocatedTokenStream extends CommonTokenStream {
+        PreallocatedTokenStream(TokenSource source, int capacity) {
+            super(source);
+            this.tokens = new java.util.ArrayList<>(capacity);
+        }
+    }
+
+    /**
      * Base implementation of parsing, which handles lexer and parser setup, and error reporting.
      *
      * @return 解析得到的语法树根节点，供调用方在需要时复用（例如字节码编译器直接消费同一棵 CST）。
@@ -38,7 +56,7 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
             characters = "   " + characters.substring(3);
         }
         LuaLexer lexer = new LuaLexer(CharStreams.fromString(characters));
-        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        CommonTokenStream tokens = newTokenStream(lexer, characters.length());
         LuaParser parser = new LuaParser(tokens);
         lexer.removeErrorListeners();
         parser.removeErrorListeners();

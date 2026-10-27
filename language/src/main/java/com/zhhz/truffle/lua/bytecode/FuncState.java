@@ -147,9 +147,12 @@ public final class FuncState {
                 return k;
             }
         }
-        LuaConstant[] nkArr = java.util.Arrays.copyOf(f.k, nk + 1);
-        nkArr[nk] = value;
-        f.k = nkArr;
+        // 均摊 O(1) 扩容：原先每加一个常量就 copyOf(nk+1)，编译大 chunk 时
+        // 常量表复制呈 O(n^2)，是启动阶段最大的一处分配（JFR: addk 30%）。
+        if (nk == f.k.length) {
+            f.k = java.util.Arrays.copyOf(f.k, Math.max(8, f.k.length * 2));
+        }
+        f.k[nk] = value;
         ctx.kmap.put(key, nk);
         return nk++;
     }
@@ -191,18 +194,20 @@ public final class FuncState {
 
     /** 登记一个局部变量调试项，返回其在 f.locvars 中的下标。 */
     public int registerLocalVar(String name) {
-        LocVar[] n = java.util.Arrays.copyOf(locvars, nlocvars + 1);
-        n[nlocvars] = new LocVar(name, 0, 0);
-        locvars = n;
+        if (nlocvars == locvars.length) {
+            locvars = java.util.Arrays.copyOf(locvars, Math.max(8, locvars.length * 2));
+        }
+        locvars[nlocvars] = new LocVar(name, 0, 0);
         return nlocvars++;
     }
 
     /** 新增一个子原型 (lparser.c: addprototype)。 */
     public Proto addPrototype() {
         Proto clp = new Proto();
-        Proto[] n = java.util.Arrays.copyOf(p, np + 1);
-        n[np] = clp;
-        p = n;
+        if (np == p.length) {
+            p = java.util.Arrays.copyOf(p, Math.max(8, p.length * 2));
+        }
+        p[np] = clp;
         np++;
         return clp;
     }
@@ -213,9 +218,10 @@ public final class FuncState {
         u.instack = (v.k == ExpDesc.Kind.VLOCAL);
         u.idx = v.info;
         u.name = name;
-        Upvaldesc[] n = java.util.Arrays.copyOf(upvalues, nups + 1);
-        n[nups] = u;
-        upvalues = n;
+        if (nups == upvalues.length) {
+            upvalues = java.util.Arrays.copyOf(upvalues, Math.max(8, upvalues.length * 2));
+        }
+        upvalues[nups] = u;
         return nups++;
     }
 
