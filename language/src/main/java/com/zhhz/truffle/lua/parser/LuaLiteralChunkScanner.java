@@ -306,6 +306,7 @@ final class LuaLiteralChunkScanner {
         int startLine = line;
         int startCharPosition = start - lineStart;
         pos++;
+        boolean hasEscape = false;
         while (true) {
             if (pos >= length) {
                 throw BAILOUT;
@@ -316,6 +317,7 @@ final class LuaLiteralChunkScanner {
                 break;
             }
             if (c == '\\') {
+                hasEscape = true;
                 parseEscape();
                 continue;
             }
@@ -324,6 +326,11 @@ final class LuaLiteralChunkScanner {
                 throw BAILOUT;
             }
             pos++;
+        }
+
+        if (!hasEscape) {
+            // 常见情况：纯文本字符串直接引用源文本切片，无需复制或逐字节解码。
+            return owner.asTruffleString(start + 1, pos - 2);
         }
 
         String raw = text.substring(start, pos);

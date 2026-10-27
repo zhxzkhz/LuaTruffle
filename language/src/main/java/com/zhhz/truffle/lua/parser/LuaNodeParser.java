@@ -186,6 +186,17 @@ public class LuaNodeParser extends LuaBaseParser {
         return -(Double) value;
     }
 
+    /**
+     * 短字符串字面量：没有转义序列时直接切片源码，避免整串解码后再逐字节编码。
+     * 转义序列仍交给 {@link #unescapeLuaString} 处理。
+     */
+    private TruffleString shortStringLiteral(Token token) {
+        if (token.getText().indexOf('\\') < 0) {
+            return asTruffleString(token, true);
+        }
+        return unescapeLuaString(asTruffleString(token, true).toJavaStringUncached(), token);
+    }
+
     /** 按源字符区间取子串，供快速扫描器构造字符串字面量使用。 */
     TruffleString asTruffleString(int start, int stop) {
         return sourceString.substringUncached(start, stop - start + 1, LuaLanguage.STRING_ENCODING, true);
@@ -1094,7 +1105,7 @@ public class LuaNodeParser extends LuaBaseParser {
         @Override
         public LuaExpressionNode visitStringChar(LuaParser.StringCharContext ctx) {
             var name = ctx.start;
-            LuaStringLiteralNode node = new LuaStringLiteralNode(unescapeLuaString(asTruffleString(name,true).toJavaStringUncached(), name));
+            LuaStringLiteralNode node = new LuaStringLiteralNode(shortStringLiteral(name));
             node.addExpressionTag();
             setSourceSectionFromContext(node,ctx);
             return node;
@@ -1103,7 +1114,7 @@ public class LuaNodeParser extends LuaBaseParser {
         @Override
         public LuaExpressionNode visitStringNormal(LuaParser.StringNormalContext ctx) {
             var name = ctx.start;
-            LuaStringLiteralNode node = new LuaStringLiteralNode(unescapeLuaString(asTruffleString(name,true).toJavaStringUncached(), name));
+            LuaStringLiteralNode node = new LuaStringLiteralNode(shortStringLiteral(name));
             node.addExpressionTag();
             setSourceSectionFromContext(node,ctx);
             return node;
