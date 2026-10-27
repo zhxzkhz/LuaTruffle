@@ -36,13 +36,27 @@ public final class LuaTableLiteralNode extends LuaExpressionNode {
         private Object[] keys = new Object[8];
         private Object[] values = new Object[8];
         private int count;
+        private int arrayCount;
+        private int hashCount;
 
         public void addArray(Object value) {
+            arrayCount++;
             add(ARRAY_FIELD, value);
         }
 
         public void addHash(Object key, Object value) {
+            hashCount++;
             add(key, value);
+        }
+
+        /** 列表式字段数量，供物化时预分配数组部分。 */
+        public int arrayCount() {
+            return arrayCount;
+        }
+
+        /** 哈希字段数量，供物化时预分配哈希桶。 */
+        public int hashCount() {
+            return hashCount;
         }
 
         private void add(Object key, Object value) {
@@ -72,7 +86,8 @@ public final class LuaTableLiteralNode extends LuaExpressionNode {
         if (!(value instanceof TableData tableData)) {
             return value;
         }
-        LuaTable table = new LuaTable(shape);
+        LuaTable table = new LuaTable(shape, tableData.arrayCount());
+        table.reserveHashCapacity(tableData.hashCount());
         int arrayIndex = 0;
         for (int i = 0; i < tableData.count; i++) {
             Object key = tableData.keys[i];

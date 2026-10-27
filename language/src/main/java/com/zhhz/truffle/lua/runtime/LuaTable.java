@@ -34,6 +34,8 @@ import static com.zhhz.truffle.lua.runtime.LuaContext.toTruffleString;
 public final class LuaTable extends LuaValue {
 
     // --- 内部状态 ---
+    private static final Object[] EMPTY_ARRAY = new Object[0];
+
     private Object[] arrayPart;
     private int arraySize; // Lua's sequence length (#t)
     private int arrayLimit; // 数组部分曾用到的最大 1-based 索引（近似 Lua 的 sizearray，用于 next 的键有效性判断）
@@ -106,9 +108,29 @@ public final class LuaTable extends LuaValue {
      * 创建一个新的、空的 LuaTable。
      */
     public LuaTable(Shape shape) {
+        this(shape, 4);
+    }
+
+    /**
+     * 创建空表并预分配数组部分容量。字面量表物化时已知字段数量，
+     * 预分配可避免逐个追加时的多次扩容复制。
+     */
+    public LuaTable(Shape shape, int arrayCapacity) {
         super(shape);
-        this.arrayPart = new Object[4]; // 初始容量
+        this.arrayPart = arrayCapacity > 0 ? new Object[arrayCapacity] : EMPTY_ARRAY;
         this.arraySize = 0;
+    }
+
+    /** 预分配哈希桶，避免物化大量字符串键时反复 rehash。 */
+    public void reserveHashCapacity(int expected) {
+        if (expected <= 0) {
+            return;
+        }
+        if (hashPart == null) {
+            hashPart = new LuaTableHash(expected);
+        } else {
+            hashPart.reserve(expected - hashPart.size());
+        }
     }
 
     // --- Getters (供AST节点和内部使用) ---

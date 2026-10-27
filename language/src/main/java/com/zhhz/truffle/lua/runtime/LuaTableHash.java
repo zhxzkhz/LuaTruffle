@@ -41,7 +41,30 @@ final class LuaTableHash {
     private int modCount;
 
     LuaTableHash() {
-        this.buckets = new Entry[8];
+        this(0);
+    }
+
+    /** 按预期条目数选择桶数组大小（负载因子 3/4），避免物化时反复扩容。 */
+    LuaTableHash(int expected) {
+        int capacity = 8;
+        while (expected > (capacity * 3) >> 2) {
+            capacity <<= 1;
+        }
+        this.buckets = new Entry[capacity];
+    }
+
+    /** 预留额外容量；仅用于已知最终规模的批量填充。 */
+    void reserve(int additional) {
+        if (additional <= 0) {
+            return;
+        }
+        int capacity = buckets.length;
+        while (size + additional > (capacity * 3) >> 2) {
+            capacity <<= 1;
+        }
+        if (capacity != buckets.length) {
+            resizeTo(capacity);
+        }
     }
 
     int size() {
@@ -193,8 +216,12 @@ final class LuaTableHash {
     }
 
     private void resize() {
+        resizeTo(buckets.length << 1);
+    }
+
+    private void resizeTo(int capacity) {
         Entry[] oldBuckets = buckets;
-        Entry[] newBuckets = new Entry[oldBuckets.length << 1];
+        Entry[] newBuckets = new Entry[capacity];
         for (Entry entry : oldBuckets) {
             Entry current = entry;
             while (current != null) {
