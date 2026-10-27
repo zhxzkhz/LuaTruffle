@@ -7,7 +7,9 @@ import com.zhhz.truffle.lua.LuaLanguage;
 import com.zhhz.truffle.lua.nodes.LuaStatementNode;
 import com.zhhz.truffle.lua.runtime.LuaContext;
 import org.antlr.v4.runtime.*;
+import org.antlr.v4.runtime.atn.PredictionMode;
 import org.antlr.v4.runtime.misc.IntervalSet;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 
 import java.util.HashMap;
 import java.util.List;
@@ -44,18 +46,39 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
     /**
      * Base implementation of parsing, which handles lexer and parser setup, and error reporting.
      *
+     * <p>先用 SLL 预测快速解析；SLL 在少数需要完整上下文的输入上可能失败，此时丢弃
+     * 整次尝试，用默认的 LL 预测重新解析。合法脚本的 CST 与 LL 路径完全一致，语法
+     * 错误也只在 LL 路径上报告，因此错误信息和行号不受影响。
+     *
      * @return 解析得到的语法树根节点，供调用方在需要时复用（例如字节码编译器直接消费同一棵 CST）。
      */
     protected static LuaParser.LualanguageContext parseLuaImpl(Source source, LuaBaseParser visitor) {
         String characters = textForParsing(source);
+        try {
+            return parseLuaImpl(source, visitor, characters, true);
+        } catch (SllRetry retry) {
+            return parseLuaImpl(source, visitor, characters, false);
+        }
+    }
+
+    private static LuaParser.LualanguageContext parseLuaImpl(Source source, LuaBaseParser visitor,
+                                                             String characters, boolean sll) {
         LuaLexer lexer = new LuaLexer(CharStreams.fromString(characters));
         CommonTokenStream tokens = newTokenStream(lexer, characters.length());
         LuaParser parser = new LuaParser(tokens);
         lexer.removeErrorListeners();
         parser.removeErrorListeners();
-        BailoutErrorListener listener = new BailoutErrorListener(source);
-        lexer.addErrorListener(listener);
-        parser.addErrorListener(listener);
+        if (sll) {
+            // SLL 预测不做完整上下文模拟，通常快得多；BailErrorStrategy 让首个
+            // 语法/预测错误立即抛出，避免在必然失败的重试上做错误恢复。
+            parser.getInterpreter().setPredictionMode(PredictionMode.SLL);
+            parser.setErrorHandler(new BailErrorStrategy());
+            lexer.addErrorListener(SllErrorListener.INSTANCE);
+        } else {
+            BailoutErrorListener listener = new BailoutErrorListener(source);
+            lexer.addErrorListener(listener);
+            parser.addErrorListener(listener);
+        }
         visitor.tokenStream = tokens;
 
         LuaParser.LualanguageContext tree;
@@ -68,6 +91,11 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
             throw new LuaParseError(source, line, column, 1,
                     chunkId(source.getName()) + ":" + line
                             + ": too many C levels (limit is 200) in main function");
+        } catch (ParseCancellationException e) {
+            if (sll) {
+                throw SllRetry.INSTANCE;
+            }
+            throw e;
         }
         return tree;
     }
@@ -182,6 +210,26 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
     protected void semErr(Token token, String message) {
         assert token != null;
         throwParseError(source, token.getLine(), token.getCharPositionInLine(), token, message);
+    }
+
+    /** SLL 预测失败时的内部重试信号；不会暴露给调用方。 */
+    private static final class SllRetry extends RuntimeException {
+        static final SllRetry INSTANCE = new SllRetry();
+
+        private SllRetry() {
+            super(null, null, false, false);
+        }
+    }
+
+    /** SLL 尝试中的词法错误：立即重试 LL，由 LL 路径报告标准 Lua 错误。 */
+    private static final class SllErrorListener extends BaseErrorListener {
+        static final SllErrorListener INSTANCE = new SllErrorListener();
+
+        @Override
+        public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                                int charPositionInLine, String msg, RecognitionException e) {
+            throw SllRetry.INSTANCE;
+        }
     }
 
     private static final class BailoutErrorListener extends BaseErrorListener {
