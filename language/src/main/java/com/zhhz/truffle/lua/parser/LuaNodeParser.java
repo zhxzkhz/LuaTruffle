@@ -18,7 +18,11 @@ import com.zhhz.truffle.lua.nodes.expression.binary.*;
 import com.zhhz.truffle.lua.nodes.expression.literals.*;
 import com.zhhz.truffle.lua.nodes.expression.logical.*;
 import com.zhhz.truffle.lua.nodes.util.LuaUnboxNodeGen;
+import org.antlr.v4.runtime.BaseErrorListener;
+import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.ParserRuleContext;
+import org.antlr.v4.runtime.RecognitionException;
+import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.TerminalNode;
 
@@ -28,8 +32,36 @@ import static com.zhhz.truffle.lua.runtime.LuaContext.toTruffleString;
 
 public class LuaNodeParser extends LuaBaseParser {
 
+    /**
+     * 字面量数据表快速路径的最小文件长度。
+     *
+     * <p>只有足够大的纯数据文件才值得启用：小脚本走完整解析器可以保证错误信息、
+     * 行号和所有语法细节完全一致，快速路径的收益也微乎其微。
+     */
+    private static final int LITERAL_CHUNK_MIN_LENGTH = 1 << 20;
+
+    /** 快速路径允许的最大嵌套层数，超过后回退到完整解析器（由它报告 C levels 错误）。 */
+    private static final int LITERAL_CHUNK_MAX_DEPTH = 200;
+
+    /** 快速路径放弃时抛出；不建栈、不填充，仅用作控制流。 */
+    private static final LiteralChunkBailout LITERAL_CHUNK_BAILOUT = new LiteralChunkBailout();
+
+    private static final BaseErrorListener LITERAL_CHUNK_ERROR_LISTENER = new BaseErrorListener() {
+        @Override
+        public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                                int charPositionInLine, String msg, RecognitionException e) {
+            throw LITERAL_CHUNK_BAILOUT;
+        }
+    };
+
     public static RootCallTarget parseRootLua(LuaLanguage language, Source source) {
         LuaNodeParser visitor = new LuaNodeParser(language, source);
+
+        RootCallTarget literalTarget = visitor.tryParseLiteralChunk();
+        if (literalTarget != null) {
+            return literalTarget;
+        }
+
         parseLuaImpl(source, visitor);
 
         final int functionStartPos = 0;
@@ -47,6 +79,267 @@ public class LuaNodeParser extends LuaBaseParser {
         attachLazyProtos(source, rootNode);
 
         return rootNode.getCallTarget();
+    }
+
+    /**
+     * 纯数据表 chunk 的快速路径：{@code return { ... }} 且所有字段都是字面量。
+     *
+     * <p>大型配置表（本项目里 8 个文件合计 82MB）占启动解析的绝大部分时间。它们没有任何
+     * 代码，只是嵌套的字面量表；完整 ANTLR 语法分析、AST visitor 和字节码编译都是纯开销。
+     * 这里复用同一个 {@link LuaLexer}（保证词法、字符串转义和行号语义与完整解析一致），
+     * 但直接扫描 token 生成紧凑的 {@link LuaTableLiteralNode.TableData}，跳过语法树、
+     * AST 节点与 Proto。
+     *
+     * <p>任何超出“字面量表”范围的 token（变量、函数调用、运算符等）都会让本方法返回
+     * {@code null}，由调用方回退到完整解析器。因此这里不需要复刻完整的 Lua 语法，
+     * 也不会改变任何脚本的语义或错误信息。
+     *
+     * @return 快速路径构建的 chunk 入口；不适用时返回 {@code null}
+     */
+    private RootCallTarget tryParseLiteralChunk() {
+        if (source.getPath() == null || source.getLength() < LITERAL_CHUNK_MIN_LENGTH) {
+            return null;
+        }
+
+        String characters = textForParsing(source);
+        LuaLexer lexer = new LuaLexer(CharStreams.fromString(characters));
+        lexer.removeErrorListeners();
+        lexer.addErrorListener(LITERAL_CHUNK_ERROR_LISTENER);
+
+        LuaTableLiteralNode.TableData data;
+        Token returnToken;
+        try {
+            returnToken = nextSignificant(lexer);
+            if (returnToken.getType() != LuaLexer.RETURN) {
+                return null;
+            }
+            if (nextSignificant(lexer).getType() != LuaLexer.OCU) {
+                return null;
+            }
+            data = parseLiteralTable(lexer, characters, 0);
+
+            Token trailing = nextSignificant(lexer);
+            if (trailing.getType() == LuaLexer.SEMI) {
+                trailing = nextSignificant(lexer);
+            }
+            if (trailing.getType() != Token.EOF) {
+                return null;
+            }
+        } catch (LiteralChunkBailout e) {
+            return null;
+        }
+
+        enterMain();
+        int chunkStart = returnToken.getStartIndex();
+        int chunkLength = Math.max(source.getLength() - chunkStart, 1);
+        LuaTableLiteralNode tableNode = new LuaTableLiteralNode(data);
+        tableNode.setSourceSection(chunkStart, chunkLength);
+        tableNode.addExpressionTag();
+        LuaReturnNode returnNode = new LuaReturnNode(new LuaExpressionNode[]{ tableNode });
+        returnNode.setSourceSection(chunkStart, chunkLength);
+        returnNode.setSourceLine(returnToken.getLine());
+        returnNode.addStatementTag();
+        LuaStatementNode block = new LuaBlockNode(new LuaStatementNode[]{ returnNode });
+        block = prependEnvironmentPrologue(block);
+        FrameDescriptor frameDescriptor = exitMain();
+
+        final SourceSection functionSrc = source.createSection(0, Math.max(source.getLength(), 0));
+        final LuaRootNode rootNode = new LuaAstRootNode(language, frameDescriptor, block,
+                functionSrc, toTruffleString(source.getName()), true);
+        rootNode.setChunk(true);
+        rootNode.insert(block);
+
+        attachLazyProtos(source, rootNode);
+
+        return rootNode.getCallTarget();
+    }
+
+    /**
+     * 扫描一个 {@code { ... }} 字面量表。调用时左花括号已被消费，返回时右花括号已被消费。
+     */
+    private LuaTableLiteralNode.TableData parseLiteralTable(LuaLexer lexer, String characters, int depth) {
+        if (depth > LITERAL_CHUNK_MAX_DEPTH) {
+            throw LITERAL_CHUNK_BAILOUT;
+        }
+
+        LuaTableLiteralNode.TableData data = new LuaTableLiteralNode.TableData();
+        Token token = nextSignificant(lexer);
+        if (token.getType() == LuaLexer.CCU) {
+            return data;
+        }
+
+        while (true) {
+            switch (token.getType()) {
+                case LuaLexer.OB -> {
+                    // [key] = value
+                    Object key = parseLiteralValue(lexer, characters, depth + 1);
+                    if (key == com.zhhz.truffle.lua.runtime.LuaNil.SINGLETON) {
+                        // 标准 Lua 在运行期报 "table index is nil"，交给完整解析器保持错误一致。
+                        throw LITERAL_CHUNK_BAILOUT;
+                    }
+                    expectToken(lexer, LuaLexer.CB);
+                    expectToken(lexer, LuaLexer.EQ);
+                    data.addHash(key, parseLiteralValue(lexer, characters, depth + 1));
+                }
+                case LuaLexer.NAME -> {
+                    // NAME = value，等价于 ["NAME"] = value
+                    TruffleString key = asTruffleString(token);
+                    expectToken(lexer, LuaLexer.EQ);
+                    data.addHash(key, parseLiteralValue(lexer, characters, depth + 1));
+                }
+                default -> data.addArray(parseLiteralValueFromToken(lexer, characters, token, depth + 1));
+            }
+
+            token = nextSignificant(lexer);
+            if (token.getType() == LuaLexer.CCU) {
+                return data;
+            }
+            if (token.getType() != LuaLexer.COMMA && token.getType() != LuaLexer.SEMI) {
+                throw LITERAL_CHUNK_BAILOUT;
+            }
+            token = nextSignificant(lexer);
+            if (token.getType() == LuaLexer.CCU) {
+                // 允许末尾多余的分隔符
+                return data;
+            }
+        }
+    }
+
+    private Object parseLiteralValue(LuaLexer lexer, String characters, int depth) {
+        return parseLiteralValueFromToken(lexer, characters, nextSignificant(lexer), depth);
+    }
+
+    private Object parseLiteralValueFromToken(LuaLexer lexer, String characters, Token token, int depth) {
+        switch (token.getType()) {
+            case LuaLexer.NIL:
+                return com.zhhz.truffle.lua.runtime.LuaNil.SINGLETON;
+            case LuaLexer.TRUE:
+                return Boolean.TRUE;
+            case LuaLexer.FALSE:
+                return Boolean.FALSE;
+            case LuaLexer.INT:
+            case LuaLexer.HEX:
+            case LuaLexer.FLOAT:
+            case LuaLexer.HEX_FLOAT:
+                return literalNumberValue(characters, token.getStartIndex(), token.getStopIndex());
+            case LuaLexer.MINUS: {
+                Token number = nextSignificant(lexer);
+                switch (number.getType()) {
+                    case LuaLexer.INT:
+                    case LuaLexer.HEX:
+                    case LuaLexer.FLOAT:
+                    case LuaLexer.HEX_FLOAT:
+                        return negateLiteralNumber(
+                                literalNumberValue(characters, number.getStartIndex(), number.getStopIndex()));
+                    default:
+                        throw LITERAL_CHUNK_BAILOUT;
+                }
+            }
+            case LuaLexer.NORMALSTRING:
+            case LuaLexer.CHARSTRING:
+                return unescapeLuaString(asTruffleString(token, true).toJavaStringUncached(), token);
+            case LuaLexer.LONGSTRING:
+                return parseLuaLongString(token.getText());
+            case LuaLexer.OCU:
+                return parseLiteralTable(lexer, characters, depth);
+            default:
+                throw LITERAL_CHUNK_BAILOUT;
+        }
+    }
+
+    private static void expectToken(LuaLexer lexer, int expectedType) {
+        if (nextSignificant(lexer).getType() != expectedType) {
+            throw LITERAL_CHUNK_BAILOUT;
+        }
+    }
+
+    /**
+     * 返回下一个默认通道 token。直接驱动 {@link LuaLexer}（不经过
+     * {@code CommonTokenStream}）时必须自行跳过空白、注释、换行与 shebang
+     * 等隐藏通道 token。
+     */
+    private static Token nextSignificant(LuaLexer lexer) {
+        Token token;
+        do {
+            token = lexer.nextToken();
+        } while (token.getType() != Token.EOF && token.getChannel() != Token.DEFAULT_CHANNEL);
+        return token;
+    }
+
+    /**
+     * 解析数字字面量，语义与 {@code LuaExpressionVisitor#visitExpNumber} 完全一致，
+     * 但直接读取源字符区间，避免为每个数字分配 {@code String}。
+     */
+    private static Object literalNumberValue(String text, int start, int stop) {
+        int length = stop - start + 1;
+        boolean isHex = length > 2 && text.charAt(start) == '0'
+                && (text.charAt(start + 1) == 'x' || text.charAt(start + 1) == 'X');
+
+        boolean hasFractionOrExponent;
+        if (isHex) {
+            hasFractionOrExponent = indexOfAny(text, start + 2, stop, '.', 'p', 'P') >= 0;
+        } else {
+            hasFractionOrExponent = indexOfAny(text, start, stop, '.', 'e', 'E') >= 0;
+        }
+
+        if (hasFractionOrExponent) {
+            String doubleText = text.substring(start, stop + 1);
+            if (isHex && indexOfAny(doubleText, 0, doubleText.length() - 1, 'p', 'P') < 0) {
+                doubleText = doubleText + "p0";
+            }
+            return Double.parseDouble(doubleText);
+        }
+
+        if (isHex) {
+            // 与标准 Lua l_str2int 一致：十六进制整数按 64 位无符号环绕。
+            long value = 0L;
+            for (int i = start + 2; i <= stop; i++) {
+                value = value * 16L + Character.digit(text.charAt(i), 16);
+            }
+            return value;
+        }
+
+        try {
+            return Long.parseLong(text, start, stop + 1, 10);
+        } catch (NumberFormatException ex) {
+            // 十进制整数溢出时标准 Lua 回退为浮点
+            return Double.parseDouble(text.substring(start, stop + 1));
+        }
+    }
+
+    private static int indexOfAny(String text, int start, int stop, char a, char b, char c) {
+        for (int i = start; i <= stop; i++) {
+            char ch = text.charAt(i);
+            if (ch == a || ch == b || ch == c) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int indexOfAny(String text, int start, int stop, char a, char b) {
+        for (int i = start; i <= stop; i++) {
+            char ch = text.charAt(i);
+            if (ch == a || ch == b) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 一元负号。Java 与 Lua 的 64 位整数取负都按二进制补码环绕。 */
+    private static Object negateLiteralNumber(Object value) {
+        if (value instanceof Long l) {
+            return -l;
+        }
+        return -(Double) value;
+    }
+
+    /** 快速路径内部的控制流异常；不会暴露给调用方。 */
+    private static final class LiteralChunkBailout extends RuntimeException {
+        LiteralChunkBailout() {
+            super(null, null, false, false);
+        }
     }
 
     /**
