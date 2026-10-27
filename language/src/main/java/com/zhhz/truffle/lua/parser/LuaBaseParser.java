@@ -84,6 +84,15 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
         LuaParser.LualanguageContext tree;
         try {
             tree = parser.lualanguage();
+            // 限制检查在解析期记录（见 LuaParserBase.exitRule），解析成功后再报告，
+            // 这样语法错误始终优先于“赋值目标过多/实参过多”这类限制错误。
+            if (parser.limitMessage() != null) {
+                Token limitToken = parser.limitToken();
+                int line = limitToken != null ? limitToken.getLine() : 1;
+                int column = limitToken != null ? limitToken.getCharPositionInLine() : 0;
+                throw new LuaParseError(source, line, column, parser.limitLength(),
+                        chunkId(source.getName()) + ":" + line + ": " + parser.limitMessage());
+            }
             tree.accept(visitor);
         } catch (LuaParserBase.CLimitReached limit) {
             int line = limit.token != null ? limit.token.getLine() : 1;

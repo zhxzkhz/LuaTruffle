@@ -269,7 +269,6 @@ public class LuaNodeParser extends LuaBaseParser {
 
     @Override
     public LuaStatementNode visitChunk(LuaParser.ChunkContext ctx) {
-        new LuaParserLimits(source, chunkId(source.getName())).check(ctx.block());
         enterMain();
         enterControlInfo();
         enterBlockInfo();
