@@ -77,6 +77,8 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
     }
 
     // 特化2: 字符串键 (这是一个很好的、常见情况的优化)
+    // 说明：Lua 源码里的字符串字面量实际是 TruffleString，Java String 只会来自宿主
+    // 互操作，保留这个特化仅用于该场景。
     @Specialization(replaces = "readArray", limit = "CACHE_LIMIT")
     protected Object readStringProperty(LuaTable table, String key,
                                         @CachedLibrary("table") DynamicObjectLibrary objLib) {
@@ -89,8 +91,21 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
         return result;
     }
 
-    // 特化3: 通用对象键
+    // 特化3: TruffleString 键（Lua 字符串字面量的实际类型）。
+    // 直接走 LuaTable.rawget(TruffleString)，跳过数组索引探测与 normalizeHashKey。
     @Specialization(replaces = "readStringProperty", limit = "CACHE_LIMIT")
+    protected Object readTruffleStringProperty(LuaTable table, TruffleString key,
+                                               @CachedLibrary("table") DynamicObjectLibrary objLib) {
+        Object result = table.rawget(key, objLib);
+
+        if (result == LuaNil.SINGLETON) {
+            return readWithMetatable(table, key);
+        }
+        return result;
+    }
+
+    // 特化4: 通用对象键
+    @Specialization(replaces = "readTruffleStringProperty", limit = "CACHE_LIMIT")
     protected Object readObjectProperty(LuaTable table, Object key,
                                         @CachedLibrary("table") DynamicObjectLibrary objLib) {
         Object result = table.rawget(key, objLib);

@@ -189,6 +189,24 @@ public final class LuaTable extends LuaValue {
                 : unwrapWeak(this.hashPart.getOrDefault(normalizedKey, LuaNil.SINGLETON));
     }
 
+    /**
+     * 字符串键的直接读取：Lua 字符串在哈希部分已经是规范形式
+     * （{@link #normalizeHashKey(Object)} 对 TruffleString 是恒等映射），
+     * 且字符串永远不可能命中数组部分，因此可以跳过数组索引探测与键规范化。
+     *
+     * <p>这是 {@code t.name} / {@code t["name"]} 的最热路径，由
+     * {@code LuaReadTableNode} 的 TruffleString 特化直接调用。
+     */
+    public Object rawget(TruffleString key, DynamicObjectLibrary objLib) {
+        LuaTableHash hash = this.hashPart;
+        if (hash == null) {
+            return LuaNil.SINGLETON;
+        }
+        // 字符串不属于可回收键（isCollectableKey 只接受 LuaValue），
+        // 即使 weakKeys 表也存放在普通哈希部分；弱值仍需解包。
+        return unwrapWeak(hash.getOrDefault(key, LuaNil.SINGLETON));
+    }
+
     public Object rawget(Object key) {
         return rawget(key,DynamicObjectLibrary.getUncached());
     }

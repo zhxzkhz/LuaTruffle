@@ -171,6 +171,12 @@ final class LuaTableHash {
         return entry == null ? fallback : entry.value;
     }
 
+    /** TruffleString 键的读取：跳过 {@link #hash(Object)} 的类型分派。 */
+    Object getOrDefault(TruffleString key, Object fallback) {
+        Entry entry = findEntry(key, spread(key.hashCode()));
+        return entry == null ? fallback : entry.value;
+    }
+
     boolean containsKey(Object key) {
         return findEntry(key, hash(key)) != null;
     }
