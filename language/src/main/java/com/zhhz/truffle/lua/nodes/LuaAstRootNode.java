@@ -156,7 +156,7 @@ public final class LuaAstRootNode extends LuaRootNode {
             if (topLevel && frame.getArguments().length == 0) {
                 return LuaNil.SINGLETON;
             }
-            return new LuaMultiValue(new Object[0]);
+            return LuaMultiValue.EMPTY;
         } finally {
             if (thread != null) {
                 // return 钩子在帧销毁之前触发，level 2 仍是将返回的函数。

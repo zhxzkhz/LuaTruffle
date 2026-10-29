@@ -110,7 +110,7 @@ public final class LuaEvalRootNode extends RootNode {
 
         // 如果脚本正常执行完毕，且没有顶层的 return 语句，
         // 则脚本的执行结果为空（在我们的模型中，是一个空的多值返回）。
-        return new LuaMultiValue(new Object[0]);
+        return LuaMultiValue.EMPTY;
     }
 
 

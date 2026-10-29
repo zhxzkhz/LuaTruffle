@@ -116,6 +116,6 @@ public final class LuaFunctionBodyNode extends LuaExpressionNode {
         nullTaken.enter();
 
         // 2. Lua 语义规定：函数自然结束时返回【零个】值（select('#') == 0）。
-        return new LuaMultiValue(new Object[0]);
+        return LuaMultiValue.EMPTY;
     }
 }

@@ -94,7 +94,7 @@ public final class LuaReturnNode extends LuaStatementNode {
 
         // 优化：无参 return 直接处理（返回零个值）
         if (argCount == 0) {
-            throw LuaReturnException.withResult(new LuaMultiValue(new Object[0]));
+            throw LuaReturnException.withResult(LuaMultiValue.EMPTY);
         }
 
         // 快速路径：单返回值 (最常见情况，如 return fib(n-1) + fib(n-2))
@@ -107,7 +107,7 @@ public final class LuaReturnNode extends LuaStatementNode {
             if (result instanceof LuaMultiValue multiValue) {
                 Object[] values = multiValue.values();
                 if (values.length == 0) {
-                    throw LuaReturnException.withResult(new LuaMultiValue(new Object[0]));
+                    throw LuaReturnException.withResult(LuaMultiValue.EMPTY);
                 }
                 if (values.length == 1) {
                     throw LuaReturnException.withResult(values[0]);
@@ -136,7 +136,7 @@ public final class LuaReturnNode extends LuaStatementNode {
         Object[] finalArguments = LuaMultiValue.collect(prefixArgs, lastResult);
 
         if (finalArguments.length == 0) {
-            throw LuaReturnException.withResult(new LuaMultiValue(new Object[0]));
+            throw LuaReturnException.withResult(LuaMultiValue.EMPTY);
         }
         if (finalArguments.length == 1) {
             throw LuaReturnException.withResult(finalArguments[0]);

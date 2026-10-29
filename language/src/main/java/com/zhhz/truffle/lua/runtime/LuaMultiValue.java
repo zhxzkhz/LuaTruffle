@@ -17,6 +17,9 @@ public final class LuaMultiValue implements TruffleObject {
      */
     public static final Object[] EMPTY_ARGUMENTS = new Object[0];
 
+    /** 共享的空多值结果（只读）：函数无返回值是最常见的情况之一。 */
+    public static final LuaMultiValue EMPTY = new LuaMultiValue(EMPTY_ARGUMENTS);
+
     private final Object[] values;
 
     public LuaMultiValue(Object[] values) {

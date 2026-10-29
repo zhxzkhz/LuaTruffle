@@ -33,7 +33,7 @@ public final class LuaReadVarargsNode extends LuaExpressionNode {
         int startIndex = 1 + fixedParamCount;
         int varargsLength = args.length - startIndex;
         if (varargsLength <= 0) {
-            return new LuaMultiValue(new Object[0]);
+            return LuaMultiValue.EMPTY;
         }
         Object[] varargs = new Object[varargsLength];
         System.arraycopy(args, startIndex, varargs, 0, varargsLength);
