@@ -40,10 +40,12 @@
  */
 package com.zhhz.truffle.lua.nodes.expression;
 
+import com.oracle.truffle.api.CompilerDirectives;
 import com.oracle.truffle.api.frame.VirtualFrame;
 import com.oracle.truffle.api.nodes.NodeInfo;
 import com.oracle.truffle.api.strings.TruffleString;
 import com.zhhz.truffle.lua.nodes.LuaExpressionNode;
+import com.zhhz.truffle.lua.runtime.LuaStringPool;
 
 /**
  * 字符串值的常量文字。
@@ -51,19 +53,35 @@ import com.zhhz.truffle.lua.nodes.LuaExpressionNode;
 @NodeInfo(shortName = "const")
 public final class LuaStringLiteralNode extends LuaExpressionNode {
 
-    private final TruffleString value;
+    /** 源码切片得到的原始字符串。 */
+    private final TruffleString rawValue;
+
+    /**
+     * 首次执行后缓存的驻留对象。标准 Lua 的短字符串是驻留的，这样表字段读取
+     * （{@code t.name}）在哈希查找里可以走身份比较，而不是每次都做内容比较。
+     */
+    @CompilerDirectives.CompilationFinal
+    private TruffleString value;
 
     public LuaStringLiteralNode(TruffleString value) {
-        this.value = value;
+        this.rawValue = value;
+        this.value = null;
     }
 
     @Override
     public TruffleString executeGeneric(VirtualFrame frame) {
-        return value;
+        TruffleString result = this.value;
+        if (result == null) {
+            CompilerDirectives.transferToInterpreterAndInvalidate();
+            result = LuaStringPool.intern(rawValue);
+            this.value = result;
+        }
+        return result;
     }
 
     @Override
     public TruffleString getUnresolvedVariableName() {
-        return value;
+        TruffleString result = value;
+        return result != null ? result : rawValue;
     }
 }

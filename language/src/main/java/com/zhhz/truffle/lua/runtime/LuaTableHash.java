@@ -189,6 +189,11 @@ final class LuaTableHash {
             entry.value = value;
             return previous;
         }
+        if (key instanceof TruffleString stringKey) {
+            // 仅新键需要驻留：已有键的 Entry.key 已经是本表的规范对象。
+            // 驻留后哈希不变（内容哈希），因此可以直接沿用上面算好的 hash。
+            key = LuaStringPool.intern(stringKey);
+        }
         if (size + 1 > (buckets.length * 3) >> 2) {
             resize();
         }
