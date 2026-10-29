@@ -26,6 +26,7 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
     @Child private LuaExpressionNode methodKeyNode;
     @Children private final LuaExpressionNode[] argumentNodes;
     @Child private InteropLibrary library;
+    @Child private LuaCallNode luaCallNode;
 
     /** 是否处于尾调用位置（由 LuaReturnNode 在解析期标记）。 */
     private boolean tailCall;
@@ -35,6 +36,7 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
         this.methodKeyNode = methodKeyNode;
         this.argumentNodes = argumentNodes;
         this.library = InteropLibrary.getFactory().createDispatched(3);
+        this.luaCallNode = LuaCallNodeGen.create();
     }
 
     /** 标记此调用处于尾调用位置（return obj:method(...)）。 */
@@ -57,15 +59,33 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
 
         Object methodKey = methodKeyNode.executeGeneric(frame);
 
-        Object[] explicitArguments = evaluateArguments(frame);
-
         // 宿主对象：按 interop 约定调用成员方法（成员函数已绑定接收者，不能再补 self）。
         if (!(receiverValue instanceof LuaValue) && receiverValue instanceof com.oracle.truffle.api.interop.TruffleObject) {
-            return dispatchHostCall(receiverValue, methodKey, explicitArguments);
+            return dispatchHostCall(receiverValue, methodKey, evaluateArguments(frame));
         }
 
-        // 方法调用读路径的 "attempt to index a ... value" 错误需要带上接收者表达式的
-        // 变量来源后缀（如 aaa.bbb:ddd() -> (field 'bbb')）。
+        int explicitArgCount = this.argumentNodes.length;
+        // 数组布局直接采用被调 Lua 帧的约定 [function, receiver, ...args]：
+        // 先给方法查找结果预留 [0]，接收者放在 [1]，实参从 [2] 开始写入。
+        // 旧实现需要“显式实参数组 + 接收者数组 + 尾调用/interop 复制”，
+        // 这里非尾调用路径只分配一次，并让 Lua 调用点直接复用该数组。
+        Object[] arguments;
+        int argOffset;
+        if (tailCall) {
+            // 尾调用负载不含函数对象：[receiver, ...args]。
+            arguments = new Object[explicitArgCount + 1];
+            arguments[0] = receiverValue;
+            argOffset = 1;
+        } else {
+            arguments = new Object[explicitArgCount + 2];
+            arguments[1] = receiverValue;
+            argOffset = 2;
+        }
+        if (explicitArgCount != 0) {
+            arguments = evaluateArgumentsInto(frame, arguments, argOffset);
+        }
+
+        // 方法查找发生在实参求值之后（与标准 Lua 的 SELF 指令顺序一致）。
         Object functionValue = unpackResult(
                 LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
 
@@ -74,33 +94,76 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
             throw LuaException.runtimeError(message, this);
         }
 
-        Object[] finalArguments = new Object[explicitArguments.length + 1];
-        finalArguments[0] = receiverValue;
-        System.arraycopy(explicitArguments, 0, finalArguments, 1, explicitArguments.length);
+        // Lua 函数：直接走专用调用节点，省掉 InteropLibrary 分发与一次额外的数组复制。
+        LuaFunction luaFunction = functionValue instanceof LuaFunction lf && isLuaRootCallTarget(lf) ? lf : null;
+        if (luaFunction != null) {
+            if (tailCall) {
+                throw new LuaTailCallException(luaFunction, arguments);
+            }
+            arguments[0] = luaFunction;
+            return luaCallNode.execute(luaFunction, arguments);
+        }
 
-        return dispatchCall(functionValue, finalArguments);
+        if (tailCall) {
+            return dispatchCall(functionValue, arguments);
+        }
+        // 非 Lua 目标：interop 需要不含预留函数槽的 [receiver, ...args]。
+        Object[] callArguments = new Object[arguments.length - 1];
+        System.arraycopy(arguments, 1, callArguments, 0, callArguments.length);
+        return dispatchCall(functionValue, callArguments);
+    }
+
+    /** 以 CallTarget 的根节点区分 Lua 函数与内建（C）函数。 */
+    private static boolean isLuaRootCallTarget(LuaFunction function) {
+        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
+                && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode;
     }
 
     @ExplodeLoop
     private Object[] evaluateArguments(VirtualFrame frame) {
         int explicitArgCount = this.argumentNodes.length;
         if (explicitArgCount == 0) {
-            return new Object[0];
+            return LuaMultiValue.EMPTY_ARGUMENTS;
         }
-        final Object[] prefixArgs = new Object[explicitArgCount - 1];
+        return evaluateArgumentsInto(frame, new Object[explicitArgCount], 0);
+    }
+
+    /**
+     * 求值实参并写入 {@code target} 的 {@code offset} 起始位置。
+     *
+     * <p>常见情况下最后一个实参只产生一个值，此时整次求值只使用调用方预分配的
+     * {@code target}；只有最后一个实参展开为 0 个或多个值时，才按实际长度重新分配。
+     * 前缀（{@code [0, offset)}，例如被调函数与接收者）在扩容时会被保留。
+     */
+    @ExplodeLoop
+    private Object[] evaluateArgumentsInto(VirtualFrame frame, Object[] target, int offset) {
+        int explicitArgCount = this.argumentNodes.length;
         for (int i = 0; i < explicitArgCount - 1; i++) {
             Object rawArg = this.argumentNodes[i].executeGeneric(frame);
             if (rawArg == null) {
                 throw LuaException.create("unexpected multi-return or nil in method call argument", this);
             }
-            prefixArgs[i] = LuaMultiValue.firstValue(rawArg);
+            target[offset + i] = LuaMultiValue.firstValue(rawArg);
         }
 
         Object lastResult = this.argumentNodes[explicitArgCount - 1].executeMultiValue(frame);
         if (lastResult == null) {
             throw LuaException.create("unexpected multi-return or nil in method call argument", this);
         }
-        return LuaMultiValue.collect(prefixArgs, lastResult);
+        int lastIndex = offset + explicitArgCount - 1;
+        if (lastResult instanceof LuaMultiValue multiValue) {
+            Object[] trailing = multiValue.values();
+            if (trailing.length == 1) {
+                target[lastIndex] = trailing[0];
+                return target;
+            }
+            Object[] expanded = new Object[lastIndex + trailing.length];
+            System.arraycopy(target, 0, expanded, 0, lastIndex);
+            System.arraycopy(trailing, 0, expanded, lastIndex, trailing.length);
+            return expanded;
+        }
+        target[lastIndex] = lastResult;
+        return target;
     }
 
     private Object dispatchHostCall(Object receiver, Object methodKey, Object[] arguments) {

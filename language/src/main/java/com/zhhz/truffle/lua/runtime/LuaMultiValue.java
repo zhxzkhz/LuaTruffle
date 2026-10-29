@@ -10,6 +10,13 @@ import java.util.Objects;
 
 @ExportLibrary(InteropLibrary.class)
 public final class LuaMultiValue implements TruffleObject {
+
+    /**
+     * 共享的空实参数组（只读）。零实参调用非常常见，避免每次调用都分配一个空数组。
+     * 调用方不得修改此数组。
+     */
+    public static final Object[] EMPTY_ARGUMENTS = new Object[0];
+
     private final Object[] values;
 
     public LuaMultiValue(Object[] values) {

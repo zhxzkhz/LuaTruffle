@@ -131,23 +131,37 @@ public final class LuaInvokeNode extends LuaExpressionNode {
     private Object[] evaluateArguments(VirtualFrame frame) {
         int argCount = this.argumentNodes.length;
         if (argCount == 0) {
-            return new Object[0];
+            return LuaMultiValue.EMPTY_ARGUMENTS;
         }
-        // 前 N-1 个参数长度固定为 1；JIT 通常能把这个小数组标量替换掉。
-        final Object[] prefixArgs = new Object[argCount - 1];
+        // 前 N-1 个参数长度固定为 1；最后一个参数通常也只产生一个值。
+        // 先按 N 个槽分配一次，只有最后一个参数真的展开成 0/多个值时才重新分配，
+        // 避免旧实现里 prefixArgs + collect 的二次分配。
+        final Object[] arguments = new Object[argCount];
         for (int i = 0; i < argCount - 1; i++) {
             Object rawArg = this.argumentNodes[i].executeGeneric(frame);
             if (rawArg == null) {
                 throw new RuntimeException("unexpected array or null return value");
             }
-            prefixArgs[i] = LuaMultiValue.firstValue(rawArg);
+            arguments[i] = LuaMultiValue.firstValue(rawArg);
         }
         // 最后一个参数可能返回多值。
         Object lastResult = this.argumentNodes[argCount - 1].executeMultiValue(frame);
         if (lastResult == null) {
             throw new RuntimeException("unexpected array or null return value");
         }
-        return LuaMultiValue.collect(prefixArgs, lastResult);
+        if (lastResult instanceof LuaMultiValue multiValue) {
+            Object[] trailing = multiValue.values();
+            if (trailing.length == 1) {
+                arguments[argCount - 1] = trailing[0];
+                return arguments;
+            }
+            Object[] expanded = new Object[argCount - 1 + trailing.length];
+            System.arraycopy(arguments, 0, expanded, 0, argCount - 1);
+            System.arraycopy(trailing, 0, expanded, argCount - 1, trailing.length);
+            return expanded;
+        }
+        arguments[argCount - 1] = lastResult;
+        return arguments;
     }
 
     private static Object[] withReceiver(Object receiver, Object[] arguments) {
