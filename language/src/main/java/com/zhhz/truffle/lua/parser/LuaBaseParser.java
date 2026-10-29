@@ -32,7 +32,7 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
      * 反复复制是启动阶段的主要分配之一（JFR: {@code ArrayList.grow} 13%）。
      * 平均一个 Lua token 约 3 个字符，预分配可以省掉绝大多数扩容复制。
      */
-    public static CommonTokenStream newTokenStream(LuaLexer lexer, int sourceLength) {
+    public static CommonTokenStream newTokenStream(TokenSource lexer, int sourceLength) {
         return new PreallocatedTokenStream(lexer, Math.max(64, sourceLength / 3 + 16));
     }
 
@@ -63,20 +63,19 @@ public abstract class LuaBaseParser extends LuaParserBaseVisitor<LuaStatementNod
 
     private static LuaParser.LualanguageContext parseLuaImpl(Source source, LuaBaseParser visitor,
                                                              String characters, boolean sll) {
-        LuaLexer lexer = new LuaLexer(CharStreams.fromString(characters));
+        LuaFastLexer lexer = new LuaFastLexer(characters);
         CommonTokenStream tokens = newTokenStream(lexer, characters.length());
         LuaParser parser = new LuaParser(tokens);
-        lexer.removeErrorListeners();
         parser.removeErrorListeners();
         if (sll) {
             // SLL 预测不做完整上下文模拟，通常快得多；BailErrorStrategy 让首个
             // 语法/预测错误立即抛出，避免在必然失败的重试上做错误恢复。
             parser.getInterpreter().setPredictionMode(PredictionMode.SLL);
             parser.setErrorHandler(new BailErrorStrategy());
-            lexer.addErrorListener(SllErrorListener.INSTANCE);
+            lexer.setErrorListener(SllErrorListener.INSTANCE);
         } else {
             BailoutErrorListener listener = new BailoutErrorListener(source);
-            lexer.addErrorListener(listener);
+            lexer.setErrorListener(listener);
             parser.addErrorListener(listener);
         }
         visitor.tokenStream = tokens;

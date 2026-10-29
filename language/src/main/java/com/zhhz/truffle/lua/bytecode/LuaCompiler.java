@@ -7,10 +7,9 @@ import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.TerminalNode;
 
 import com.zhhz.truffle.lua.parser.LuaBaseParser;
-import com.zhhz.truffle.lua.parser.LuaLexer;
+import com.zhhz.truffle.lua.parser.LuaFastLexer;
 import com.zhhz.truffle.lua.parser.LuaParser;
 
-import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 
 /**
@@ -55,8 +54,7 @@ public final class LuaCompiler {
      * （见 {@code LuaBaseParser.toByteModelText}）：每个字符对应一个源字节。
      */
     public static Proto compile(String source, String sourceName) {
-        LuaLexer lexer = new LuaLexer(CharStreams.fromString(source));
-        lexer.removeErrorListeners();
+        LuaFastLexer lexer = new LuaFastLexer(source);
         CommonTokenStream tokens = LuaBaseParser.newTokenStream(lexer, source.length());
         LuaParser parser = new LuaParser(tokens);
         parser.removeErrorListeners();
