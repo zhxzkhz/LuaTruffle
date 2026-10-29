@@ -79,13 +79,13 @@ final class LuaLiteralChunkScanner {
     }
 
     /**
-     * 扫描一个 table 构造器。调用时当前位置在 {@code {} 之前，返回时已消费右花括号。
+     * 扫描一个 table 构造器。调用时调用方已跳过空白且当前位置在 {@code {}}，
+     * 返回时已消费右花括号。
      */
     private LuaTableLiteralNode.TableData parseTable(int depth) {
         if (depth > MAX_DEPTH) {
             throw BAILOUT;
         }
-        skipTrivia();
         expect('{');
         LuaTableLiteralNode.TableData data = new LuaTableLiteralNode.TableData();
         skipTrivia();
@@ -94,22 +94,20 @@ final class LuaLiteralChunkScanner {
         }
 
         while (true) {
-            skipTrivia();
+            // 循环顶不重复 skipTrivia：进入循环前的空白已由首字段前的
+            // skipTrivia 或分隔符后的处理跳过。
             char c = current();
             if (c == '[' && !isLongStringStart()) {
                 // [key] = value
                 pos++;
                 Object key = parseValue(depth + 1);
-                skipTrivia();
-                expect(']');
-                skipTrivia();
-                expect('=');
-                Object value = parseValue(depth + 1);
+                expectAfterTrivia(']');
+                expectAfterTrivia('=');
                 if (key == LuaNil.SINGLETON) {
                     // 标准 Lua 在运行期报 "table index is nil"，交给完整解析器保持错误一致。
                     throw BAILOUT;
                 }
-                data.addHash(key, value);
+                data.addHash(key, parseValue(depth + 1));
             } else if (isNameStart(c)) {
                 int nameStart = pos;
                 int nameEnd = readName();
@@ -124,28 +122,38 @@ final class LuaLiteralChunkScanner {
                     throw BAILOUT;
                 } else {
                     // NAME = value 等价于 ["NAME"] = value
-                    skipTrivia();
-                    if (!consume('=')) {
-                        // 列表式字段里的变量/函数调用等，快速路径不处理。
-                        throw BAILOUT;
-                    }
+                    expectAfterTrivia('=');
                     TruffleString key = owner.asTruffleString(nameStart, nameEnd - 1);
                     data.addHash(key, parseValue(depth + 1));
                 }
             } else {
-                data.addArray(parseValue(depth + 1));
+                // 列表式字段：空白已跳过，直接扫描值。
+                data.addArray(parseValueAfterTrivia(depth + 1));
             }
 
-            skipTrivia();
-            if (consume('}')) {
+            // 字段结束：值后紧跟 '}' / ',' / ';' 的紧凑写法直接比较，省去一次 skipTrivia。
+            if (pos < length && (c = text.charAt(pos)) == '}') {
                 return data;
             }
-            if (!consume(',') && !consume(';')) {
-                throw BAILOUT;
+            if (pos < length && (c == ',' || c == ';')) {
+                pos++;
+            } else {
+                skipTrivia();
+                if (consume('}')) {
+                    return data;
+                }
+                if (!consume(',') && !consume(';')) {
+                    throw BAILOUT;
+                }
+            }
+            // 分隔符后：紧跟 '}'（末尾多余分隔符）时也免一次 skipTrivia；
+            // 否则跳过空白，进入下一轮循环（循环顶不再重复跳过）。
+            if (pos < length && text.charAt(pos) == '}') {
+                // 允许末尾多余的分隔符
+                return data;
             }
             skipTrivia();
             if (consume('}')) {
-                // 允许末尾多余的分隔符
                 return data;
             }
         }
@@ -155,7 +163,23 @@ final class LuaLiteralChunkScanner {
      * 扫描一个字面量表达式。只接受本快速路径支持的标量、嵌套 table 与一元负号。
      */
     private Object parseValue(int depth) {
+        if (pos < length) {
+            char c = text.charAt(pos);
+            // 与 skipTrivia 的判断一致：非空白、非注释即视为值已就绪
+            // （'#' 仅在 pos==0 时是 shebang，这里 pos 必大于 0）。
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\u000B' && c != '\u000C'
+                    && (c != '-' || pos + 1 >= length || text.charAt(pos + 1) != '-')) {
+                return parseValueAfterTrivia(depth);
+            }
+        }
         skipTrivia();
+        return parseValueAfterTrivia(depth);
+    }
+
+    /**
+     * 与 {@link #parseValue} 相同，但要求调用时已跳过空白。
+     */
+    private Object parseValueAfterTrivia(int depth) {
         char c = current();
         if (c == '{') {
             return parseTable(depth);
@@ -487,23 +511,35 @@ final class LuaLiteralChunkScanner {
     }
 
     private void skipTrivia() {
-        while (pos < length) {
-            char c = text.charAt(pos);
+        // 空白扫描是大文件的主要开销：用局部变量承载 pos，
+        // 避免循环体内逐字符读写实例字段（JIT 无法把实例字段跨
+        // consumeNewline/skipComment 调用提升到寄存器）。
+        String t = text;
+        int n = length;
+        int p = pos;
+        while (p < n) {
+            char c = t.charAt(p);
             if (c == ' ' || c == '\t' || c == '\u000B' || c == '\u000C') {
-                pos++;
+                p++;
             } else if (c == '\r' || c == '\n') {
+                pos = p;
                 consumeNewline();
-            } else if (c == '#' && pos == 0) {
-                // 与 LuaLexer 的 SHEBANG 一致：文件首字符 '#' 后的整行被忽略。
-                while (pos < length && text.charAt(pos) != '\r' && text.charAt(pos) != '\n') {
-                    pos++;
-                }
-            } else if (c == '-' && pos + 1 < length && text.charAt(pos + 1) == '-') {
+                p = pos;
+            } else if (c == '-' && p + 1 < n && t.charAt(p + 1) == '-') {
+                pos = p;
                 skipComment();
+                p = pos;
+            } else if (c == '#' && p == 0) {
+                // 与 LuaLexer 的 SHEBANG 一致：文件首字符 '#' 后的整行被忽略。
+                while (p < n && t.charAt(p) != '\r' && t.charAt(p) != '\n') {
+                    p++;
+                }
             } else {
+                pos = p;
                 return;
             }
         }
+        pos = p;
     }
 
     private void skipComment() {
@@ -560,11 +596,20 @@ final class LuaLiteralChunkScanner {
     }
 
     private int readName() {
-        pos++;
-        while (pos < length && isNameChar(text.charAt(pos))) {
-            pos++;
+        // 与 skipTrivia 相同：局部变量承载 pos，名字字符扫描免读写实例字段。
+        String t = text;
+        int n = length;
+        int p = pos + 1;
+        while (p < n) {
+            char c = t.charAt(p);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9')) {
+                p++;
+            } else {
+                break;
+            }
         }
-        return pos;
+        pos = p;
+        return p;
     }
 
     private boolean isKeyword(int start, int end) {
@@ -596,6 +641,19 @@ final class LuaLiteralChunkScanner {
             return true;
         }
         return false;
+    }
+
+    /**
+     * 等价于 {@code skipTrivia(); expect(expected);}，但字符紧跟在前时直接
+     * 比较，省去一次 skipTrivia 调用（紧凑数据表的常见形态）。
+     */
+    private void expectAfterTrivia(char expected) {
+        if (pos < length && text.charAt(pos) == expected) {
+            pos++;
+        } else {
+            skipTrivia();
+            expect(expected);
+        }
     }
 
     private void expect(char expected) {
