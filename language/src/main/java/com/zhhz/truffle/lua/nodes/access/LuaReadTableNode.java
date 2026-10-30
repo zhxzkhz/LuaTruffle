@@ -219,15 +219,22 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
      * 而是走缓存的 InteropLibrary，让 {@link LuaFunction} 自身的 DirectCallNode 缓存生效。
      */
     private Object readWithMetatable(Object table, Object key) {
-        return readWithMetatable(this, table, key, null, indexCaches, indexInterop);
+        return readWithMetatable(this, table, key, null, indexCaches, indexInterop, true);
     }
 
     private static Object readWithMetatableUncached(Node node, Object table, Object key, String indexSuffix) {
-        return readWithMetatable(node, table, key, indexSuffix, null, InteropLibrary.getUncached());
+        return readWithMetatable(node, table, key, indexSuffix, null, InteropLibrary.getUncached(), true);
     }
 
+    /**
+     * @param skipFirstLookup 调用者是否已经在进入前对 {@code table} 做过一次
+     *        {@code rawget} 并确认未命中。所有调用点都满足这一条件（特化读、回退读、
+     *        非缓存读都会先查表），因此跳过首次迭代的重复查找；若首次迭代的目标不是
+     *        {@code LuaTable}（宿主对象、字符串等），该标志自然不起作用。元表链的后续
+     *        迭代仍会正常查找。
+     */
     private static Object readWithMetatable(Node node, Object table, Object key, String indexSuffix,
-                                            IndexCache[] caches, InteropLibrary interop) {
+                                            IndexCache[] caches, InteropLibrary interop, boolean skipFirstLookup) {
         DynamicObjectLibrary objLib = DynamicObjectLibrary.getUncached();
         Object current = table;
         LuaContext context = null;
@@ -235,9 +242,11 @@ public abstract class LuaReadTableNode extends LuaExpressionNode {
             Object indexValue;
             LuaTable metatable;
             if (current instanceof LuaTable luaTable) {
-                Object result = luaTable.rawget(key, objLib);
-                if (result != LuaNil.SINGLETON) {
-                    return result;
+                if (!(skipFirstLookup && loop == 0)) {
+                    Object result = luaTable.rawget(key, objLib);
+                    if (result != LuaNil.SINGLETON) {
+                        return result;
+                    }
                 }
                 metatable = luaTable.getMetatable();
                 if (metatable == null) {
