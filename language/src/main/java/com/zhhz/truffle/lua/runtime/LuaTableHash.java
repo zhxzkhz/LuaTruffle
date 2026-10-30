@@ -121,7 +121,38 @@ final class LuaTableHash {
     private Entry findEntry(Object key, int hash) {
         Entry entry = buckets[(buckets.length - 1) & hash];
         while (entry != null) {
-            if (entry.hash == hash && keysEqual(entry.key, key)) {
+            if (entry.key == key || (entry.hash == hash && keysEqual(entry.key, key))) {
+                return entry;
+            }
+            entry = entry.next;
+        }
+        return null;
+    }
+
+    /**
+     * 字符串键特化：字符串键在插入时已驻留，绝大多数命中是同一个对象，
+     * 因此先做身份比较，只有内容相等（宿主传入的非驻留字符串）才走 {@code equals}。
+     */
+    private Entry findEntry(TruffleString key, int hash) {
+        Entry entry = buckets[(buckets.length - 1) & hash];
+        while (entry != null) {
+            Object entryKey = entry.key;
+            if (entryKey == key) {
+                return entry;
+            }
+            if (entry.hash == hash && entryKey instanceof TruffleString other && key.equals(other)) {
+                return entry;
+            }
+            entry = entry.next;
+        }
+        return null;
+    }
+
+    /** 整数键特化：哈希部分里的整数键统一规范化为 {@code Long}。 */
+    private Entry findEntry(long key, int hash) {
+        Entry entry = buckets[(buckets.length - 1) & hash];
+        while (entry != null) {
+            if (entry.hash == hash && entry.key instanceof Long other && other.longValue() == key) {
                 return entry;
             }
             entry = entry.next;
@@ -174,6 +205,12 @@ final class LuaTableHash {
     /** TruffleString 键的读取：跳过 {@link #hash(Object)} 的类型分派。 */
     Object getOrDefault(TruffleString key, Object fallback) {
         Entry entry = findEntry(key, spread(key.hashCode()));
+        return entry == null ? fallback : entry.value;
+    }
+
+    /** 整数键的读取：跳过 {@code Long} 装箱与 {@link #hash(Object)} 的类型分派。 */
+    Object getOrDefault(long key, Object fallback) {
+        Entry entry = findEntry(key, spread((int) (key ^ (key >>> 32))));
         return entry == null ? fallback : entry.value;
     }
 

@@ -211,13 +211,38 @@ public final class LuaTable extends LuaValue {
         return rawget(key,DynamicObjectLibrary.getUncached());
     }
 
+    /**
+     * 整数键的直接读取：跳过 {@code Long} 装箱与 {@link #toArrayIndex(Object)} 的类型分派。
+     *
+     * <p>数组下标读取（{@code a[i]}）在循环里极高频，旧路径每次都会把 {@code long}
+     * 装箱成 {@code Long} 再在 {@link #rawget(Object, DynamicObjectLibrary)} 里拆箱；
+     * 这里直接使用原始 {@code long} 完成数组部分与稀疏哈希部分的查找。
+     */
+    public Object rawget(long key, DynamicObjectLibrary objLib) {
+        if (isArrayIndex(key)) {
+            int index = (int) key - 1;
+            if (index < this.arraySize) {
+                Object value = this.arrayPart[index];
+                if (value != null) {
+                    Object unwrapped = unwrapWeak(value);
+                    if (unwrapped != LuaNil.SINGLETON) {
+                        return unwrapped;
+                    }
+                }
+            }
+        }
+        LuaTableHash hash = this.hashPart;
+        return hash == null ? LuaNil.SINGLETON
+                : unwrapWeak(hash.getOrDefault(key, LuaNil.SINGLETON));
+    }
+
     /** 元表的 {@code __index} 内容版本；索引内联缓存用。 */
     public int getIndexVersion() {
         return indexVersion;
     }
 
     public Object rawget(long key) {
-        return rawget(Long.valueOf(key), DynamicObjectLibrary.getUncached());
+        return rawget(key, DynamicObjectLibrary.getUncached());
     }
 
     public void rawset(Object key, Object value) {
