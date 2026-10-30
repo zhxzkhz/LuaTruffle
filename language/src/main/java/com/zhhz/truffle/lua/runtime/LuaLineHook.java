@@ -48,13 +48,27 @@ public final class LuaLineHook {
     private static final java.util.concurrent.atomic.AtomicInteger ACTIVE_CONTEXTS =
             new java.util.concurrent.atomic.AtomicInteger();
 
+    /**
+     * “从未有任何上下文启用钩子”的假设。控制流节点每语句/每回边都要检查，
+     * 编译后可折叠为常量 false；第一次启用钩子时失效，之后回退到原子计数
+     * （失效不可逆，但钩子是罕见功能）。
+     */
+    private static final com.oracle.truffle.api.Assumption NO_ACTIVE_CONTEXTS =
+            com.oracle.truffle.api.Truffle.getRuntime().createAssumption("lua.noActiveContexts");
+
     /** 由 DebugLibrary 在上下文的钩子状态变化时调用（delta 为 +1/-1）。 */
     public static void adjustActiveContexts(int delta) {
-        ACTIVE_CONTEXTS.addAndGet(delta);
+        int previous = ACTIVE_CONTEXTS.getAndAdd(delta);
+        if (previous <= 0 && previous + delta > 0) {
+            NO_ACTIVE_CONTEXTS.invalidate();
+        }
     }
 
     /** 是否有任意上下文启用了钩子（无钩子时控制流节点可跳过事件调用）。 */
     public static boolean isAnyActiveContext() {
+        if (NO_ACTIVE_CONTEXTS.isValid()) {
+            return false;
+        }
         return ACTIVE_CONTEXTS.get() != 0;
     }
 
@@ -64,7 +78,7 @@ public final class LuaLineHook {
             return;
         }
         LuaContext context = LuaContext.get(location);
-        if (context == null || !context.isAnyHookActive()) {
+        if (context == null || !context.mayHaveActiveHooks()) {
             return;
         }
         fireLine(context, line, force);

@@ -99,14 +99,14 @@ public class BuiltinRootNode extends RootNode {
         context.enterBuiltin(this);
         try {
             // 参考实现 ldo.c:luaD_precall 在调用 C 函数体之前触发 call 钩子。
-            if (context.isAnyHookActive()) {
+            if (context.mayHaveActiveHooks()) {
                 LuaLineHook.fireCall(context);
             }
             return builtinNode.execute(userArguments);
         } finally {
             try {
                 // 参考实现 luaD_poscall 在返回前触发 return 钩子（钩子已在体内清除时不再触发）。
-                if (context.isAnyHookActive()) {
+                if (context.mayHaveActiveHooks()) {
                     LuaLineHook.fireReturn(context);
                 }
             } finally {

@@ -191,7 +191,7 @@ public final class LuaVm {
             try {
                 // 与参考实现一致：call 钩子在压入被调帧之后触发，
                 // 因此钩子内 debug.getinfo(2) 看到的是被调用的函数。
-                if (context.isAnyHookActive()) {
+                if (context.mayHaveActiveHooks()) {
                     if (tailEntry) {
                         LuaLineHook.fireTailCall(context);
                     } else {
@@ -203,7 +203,7 @@ public final class LuaVm {
                 try {
                     // 尾调用已把 return 事件交由链尾帧负责（参考实现复用调用者 CallInfo），
                     // 否则 return 钩子在弹栈之前触发，level 2 仍是将返回的函数。
-                    if (!f.tailDelegated && context.isAnyHookActive()) {
+                    if (!f.tailDelegated && context.mayHaveActiveHooks()) {
                         LuaLineHook.fireReturn(context);
                     }
                 } finally {
@@ -684,7 +684,7 @@ public final class LuaVm {
      * 把 {@code oldpc} 重置为调用者的 savedpc），从而抑制同行事件的重复触发。
      */
     private void dispatchHooks(Frame f, int idx) {
-        if (context.isAnyHookActive()) {
+        if (context.mayHaveActiveHooks()) {
             boolean active = !context.isInHook();
             boolean needLine = active && context.isHookMask('l');
             boolean needCount = active && context.getHookCount() > 0;

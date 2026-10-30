@@ -125,7 +125,7 @@ public final class LuaAstRootNode extends LuaRootNode {
             // 与参考实现一致：call 钩子在函数帧建立之后触发，
             // 因此钩子内 debug.getinfo(2) 看到的是被调用的函数（而不是调用点）。
             // 由尾调用进入时报告 "tail call"（ldo.c:callhook 检查前一条指令）。
-            if (context.isAnyHookActive()) {
+            if (context.mayHaveActiveHooks()) {
                 if (tailEntry) {
                     LuaLineHook.fireTailCall(context);
                 } else {
@@ -160,7 +160,7 @@ public final class LuaAstRootNode extends LuaRootNode {
         } finally {
             if (thread != null) {
                 // return 钩子在帧销毁之前触发，level 2 仍是将返回的函数。
-                if (!tailExit && context.isAnyHookActive()) {
+                if (!tailExit && context.mayHaveActiveHooks()) {
                     LuaLineHook.fireReturn(context);
                 }
                 thread.popAstFrame();

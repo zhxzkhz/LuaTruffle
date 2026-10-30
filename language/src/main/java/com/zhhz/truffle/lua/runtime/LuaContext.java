@@ -200,6 +200,14 @@ public final class LuaContext {
     /** 是否存在任意活跃钩子：VM 解释循环据此快速跳过每指令的线程状态查询。 */
     private volatile boolean anyHookActive;
 
+    /**
+     * “从未启用过钩子”的假设。正常执行路径据此把钩子检查常量折叠为 false；
+     * 第一次启用钩子时失效，之后回退到 {@link #anyHookActive} 字段（失效不可逆，
+     * 但钩子本身是罕见功能，退化为一次 volatile 读即可）。
+     */
+    private final com.oracle.truffle.api.Assumption noActiveHooks =
+            com.oracle.truffle.api.Truffle.getRuntime().createAssumption("lua.noActiveHooks");
+
     // coroutine 当前线程跟踪：每个 Java 线程对应一个 LuaThread（协程）或 null（主线程）。
     // 主线程的 LuaThread 也存入此 ThreadLocal，以便 coroutine.running() 能正确返回。
     private final ThreadLocal<LuaThread> currentCoroutine = new ThreadLocal<>();
@@ -207,6 +215,10 @@ public final class LuaContext {
     private LuaThread mainThread;
     /** 是否创建过协程。为 false 时所有执行都在主线程，可跳过 ThreadLocal 查询。 */
     private volatile boolean anyCoroutine;
+
+    /** “从未创建过协程”的假设：编译后主线程查询折叠为直接读字段。 */
+    private final com.oracle.truffle.api.Assumption noCoroutines =
+            com.oracle.truffle.api.Truffle.getRuntime().createAssumption("lua.noCoroutines");
 
     /** 当前执行线程对应的 LuaThread（协程或主线程）。 */
     @TruffleBoundary
@@ -223,6 +235,9 @@ public final class LuaContext {
      * 一旦创建过协程才回退到 {@link #currentThread()}。
      */
     public LuaThread currentThreadFast() {
+        if (noCoroutines.isValid()) {
+            return mainThread;
+        }
         return anyCoroutine ? currentThread() : mainThread;
     }
 
@@ -307,7 +322,23 @@ public final class LuaContext {
     public void setHookBindingCall(boolean value) { this.hookBindingCall = value; }
     public java.util.Set<LuaThread> getHookedThreads() { return hookedThreads; }
     public boolean isAnyHookActive() { return anyHookActive; }
-    public void setAnyHookActive(boolean value) { this.anyHookActive = value; }
+
+    /**
+     * 热路径钩子查询：从未启用过钩子时编译为常量 false；启用过之后回退到字段。
+     */
+    public boolean mayHaveActiveHooks() {
+        if (noActiveHooks.isValid()) {
+            return false;
+        }
+        return anyHookActive;
+    }
+    public void setAnyHookActive(boolean value) {
+        boolean activate = value && !this.anyHookActive;
+        this.anyHookActive = value;
+        if (activate) {
+            noActiveHooks.invalidate();
+        }
+    }
 
     // 字节码 VM 的逻辑调用栈（见 com.zhhz.truffle.lua.vm.VmFrame）。
     // VM 整条调用栈运行在单个 Truffle 帧内，因此显式维护此列表供 debug 库做层级查询。
@@ -345,6 +376,7 @@ public final class LuaContext {
     public void registerCoroutine(LuaThread thread) {
         coroutineThreads.add(thread);
         anyCoroutine = true;
+        noCoroutines.invalidate();
     }
 
     /**
