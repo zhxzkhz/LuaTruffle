@@ -159,6 +159,16 @@ public final class LuaTable extends LuaValue {
      * @return The value associated with the key, or {@link LuaNil#SINGLETON} if not found.
      */
     public Object rawget(Object key, DynamicObjectLibrary objLib) {
+        // 字符串/整数键走特化路径：元表链与方法查找（readWithMetatable/readUncached）
+        // 都以 Object 形式传入原始键，而它们是最热的读取来源；这里一次类型分派即可
+        // 跳过 toArrayIndex + normalizeHashKey 的多层 instanceof 检查。
+        if (key instanceof TruffleString stringKey) {
+            return rawget(stringKey, objLib);
+        }
+        if (key instanceof Long longKey) {
+            return rawget(longKey.longValue(), objLib);
+        }
+
         // --- 1. 快速路径：尝试作为数组索引读取 ---
         // 整数键优先读取数组部分；稀疏整数键仍可能存储在哈希部分。
         int arrayIndex = toArrayIndex(key);
