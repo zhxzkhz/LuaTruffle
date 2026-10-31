@@ -95,36 +95,92 @@ public final class LuaInvokeNode extends LuaExpressionNode {
 
 
 
-        // 2. 实参求值：得到不含 self 的显式实参（最后一个参数可能展开多返回值）。
-        Object[] explicitArguments = evaluateArguments(frame);
+        // 2. 实参求值。尾调用负载与普通调用布局不同，分别处理以避免多一次复制。
+        if (tailCall) {
+            Object[] explicitArguments = evaluateArguments(frame);
+            if (notCallable) {
+                throw LuaException.runtimeError(getMessage(functionValue), this);
+            }
+            LuaFunction luaFunction = functionValue instanceof LuaFunction lf && isLuaRootCallTarget(lf)
+                    ? lf : null;
+            if (luaFunction != null) {
+                throw new LuaTailCallException(luaFunction, withReceiver(callableReceiver, explicitArguments));
+            }
+            Object[] finalArguments = explicitArguments.length == 0 && callableReceiver == null
+                    ? null
+                    : withReceiver(callableReceiver, explicitArguments);
+            return dispatchInteropCall(functionValue, finalArguments, instantiate);
+        }
+
+        // 普通调用：直接按被调 Lua 帧的约定一次构造 [function, receiver?, ...args]，
+        // 实参就地写入；只有目标不是 Lua 函数时才剥掉函数槽复制一次。
+        int argCount = this.argumentNodes.length;
+        int offset = 1 + (callableReceiver == null ? 0 : 1);
+        Object[] frameArguments = new Object[offset + argCount];
+        frameArguments[0] = functionValue;
+        if (callableReceiver != null) {
+            frameArguments[1] = callableReceiver;
+        }
+        if (argCount != 0) {
+            frameArguments = evaluateArgumentsInto(frame, frameArguments, offset);
+        }
 
         if (notCallable) {
             throw LuaException.runtimeError(getMessage(functionValue), this);
         }
 
-        // Lua 函数：直接走专用调用节点，参数数组一次构造成 [function, receiver?, ...args]，
-        // 省掉 InteropLibrary 分发与一次额外的数组复制（递归调用最热路径）。
+        // Lua 函数：直接走专用调用节点，省掉 InteropLibrary 分发。
         LuaFunction luaFunction = functionValue instanceof LuaFunction lf && isLuaRootCallTarget(lf)
                 ? lf : null;
         if (luaFunction != null) {
-            if (tailCall) {
-                throw new LuaTailCallException(luaFunction, withReceiver(callableReceiver, explicitArguments));
-            }
-            Object[] frameArguments = new Object[explicitArguments.length + 1
-                    + (callableReceiver == null ? 0 : 1)];
             frameArguments[0] = luaFunction;
-            int offset = 1;
-            if (callableReceiver != null) {
-                frameArguments[offset++] = callableReceiver;
-            }
-            System.arraycopy(explicitArguments, 0, frameArguments, offset, explicitArguments.length);
             return luaCallNode.execute(luaFunction, frameArguments);
         }
 
-        Object[] finalArguments = explicitArguments.length == 0 && callableReceiver == null
-                ? null
-                : withReceiver(callableReceiver, explicitArguments);
+        Object[] finalArguments = null;
+        if (frameArguments.length > 1) {
+            finalArguments = new Object[frameArguments.length - 1];
+            System.arraycopy(frameArguments, 1, finalArguments, 0, finalArguments.length);
+        }
         return dispatchInteropCall(functionValue, finalArguments, instantiate);
+    }
+
+    /**
+     * 求值实参并写入 {@code target} 的 {@code offset} 起始位置。
+     *
+     * <p>常见情况下最后一个实参只产生一个值，此时整次求值只使用调用方预分配的
+     * {@code target}；只有最后一个实参展开为 0 个或多个值时，才按实际长度重新分配。
+     * 前缀（{@code [0, offset)}，例如被调函数与接收者）在扩容时会被保留。
+     */
+    @ExplodeLoop
+    private Object[] evaluateArgumentsInto(VirtualFrame frame, Object[] target, int offset) {
+        int argCount = this.argumentNodes.length;
+        for (int i = 0; i < argCount - 1; i++) {
+            Object rawArg = this.argumentNodes[i].executeGeneric(frame);
+            if (rawArg == null) {
+                throw new RuntimeException("unexpected array or null return value");
+            }
+            target[offset + i] = LuaMultiValue.firstValue(rawArg);
+        }
+        // 最后一个参数可能返回多值。
+        Object lastResult = this.argumentNodes[argCount - 1].executeMultiValue(frame);
+        if (lastResult == null) {
+            throw new RuntimeException("unexpected array or null return value");
+        }
+        int lastIndex = offset + argCount - 1;
+        if (lastResult instanceof LuaMultiValue multiValue) {
+            Object[] trailing = multiValue.values();
+            if (trailing.length == 1) {
+                target[lastIndex] = trailing[0];
+                return target;
+            }
+            Object[] expanded = new Object[lastIndex + trailing.length];
+            System.arraycopy(target, 0, expanded, 0, lastIndex);
+            System.arraycopy(trailing, 0, expanded, lastIndex, trailing.length);
+            return expanded;
+        }
+        target[lastIndex] = lastResult;
+        return target;
     }
 
     @ExplodeLoop
