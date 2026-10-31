@@ -96,7 +96,7 @@ public class BuiltinRootNode extends RootNode {
         com.oracle.truffle.api.nodes.Node pending = context.takePendingCallSite();
         com.oracle.truffle.api.nodes.Node previousActive = context.getActiveCallSite();
         context.setActiveCallSite(pending);
-        context.enterBuiltin(this);
+        com.oracle.truffle.api.nodes.RootNode previousBuiltin = context.enterBuiltin(this);
         try {
             // 参考实现 ldo.c:luaD_precall 在调用 C 函数体之前触发 call 钩子。
             if (context.mayHaveActiveHooks()) {
@@ -110,7 +110,7 @@ public class BuiltinRootNode extends RootNode {
                     LuaLineHook.fireReturn(context);
                 }
             } finally {
-                context.exitBuiltin();
+                context.exitBuiltin(previousBuiltin);
                 context.setActiveCallSite(previousActive);
             }
         }

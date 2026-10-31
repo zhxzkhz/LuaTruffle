@@ -351,6 +351,15 @@ public final class LuaContext {
         return thread != null ? thread.debugStacks() : fallbackDebugStacks;
     }
 
+    /**
+     * 热路径版本：无协程时直接返回主线程的调试栈，避免每次内建调用都穿过
+     * {@link #currentThread()} 的 {@code @TruffleBoundary}。
+     */
+    private LuaThread.DebugStacks debugStacksFast() {
+        LuaThread thread = currentThreadFast();
+        return thread != null ? thread.debugStacks() : fallbackDebugStacks;
+    }
+
     public java.util.List<com.zhhz.truffle.lua.vm.VmFrame> getVmFrames() { return debugStacks().vmFrames; }
 
     public java.util.List<com.zhhz.truffle.lua.vm.LuaVm> getVmContainers() { return debugStacks().vmContainers; }
@@ -1265,29 +1274,32 @@ public final class LuaContext {
         errorHandler = handler;
     }
 
-    /** 进入一个内建（C）函数调用；超过 LUAI_MAXCCALLS 抛 "C stack overflow"。 */
-    public void enterBuiltin(com.oracle.truffle.api.nodes.Node location) {
+    /**
+     * 进入一个内建（C）函数调用；超过 LUAI_MAXCCALLS 抛 "C stack overflow"。
+     *
+     * @return 进入前的活跃内建 RootNode，退出时必须原样传给 {@link #exitBuiltin}
+     */
+    public com.oracle.truffle.api.nodes.RootNode enterBuiltin(com.oracle.truffle.api.nodes.Node location) {
         if (++cCallDepth >= LUAI_MAXCCALLS) {
             cCallDepth--;
             throw stackError("C stack overflow", location);
         }
-        // 活跃内建 RootNode 栈（每线程，外层在前），debug 库据此跳过自身的 C 帧。
-        debugStacks().builtinRoots.add(
-                location instanceof com.oracle.truffle.api.nodes.RootNode root ? root : null);
+        // 活跃内建 RootNode（每线程），debug 库据此跳过自身的 C 帧。
+        // 内建调用严格嵌套，只需保存栈顶；调用方负责在退出时恢复。
+        LuaThread.DebugStacks stacks = debugStacksFast();
+        com.oracle.truffle.api.nodes.RootNode previous = stacks.currentBuiltinRoot;
+        stacks.currentBuiltinRoot =
+                location instanceof com.oracle.truffle.api.nodes.RootNode root ? root : null;
+        return previous;
     }
 
     /** 当前正在执行的内建（C 函数）RootNode；debug 库据此跳过自身的栈帧。 */
     public com.oracle.truffle.api.nodes.RootNode getCurrentBuiltinRoot() {
-        java.util.List<com.oracle.truffle.api.nodes.RootNode> roots = debugStacks().builtinRoots;
-        int last = roots.size() - 1;
-        return last >= 0 ? roots.get(last) : null;
+        return debugStacks().currentBuiltinRoot;
     }
 
-    public void exitBuiltin() {
-        java.util.List<com.oracle.truffle.api.nodes.RootNode> roots = debugStacks().builtinRoots;
-        if (!roots.isEmpty()) {
-            roots.remove(roots.size() - 1);
-        }
+    public void exitBuiltin(com.oracle.truffle.api.nodes.RootNode previous) {
+        debugStacksFast().currentBuiltinRoot = previous;
         if (--cCallDepth <= 0) {
             cCallDepth = 0;
             // 栈已完全展开：清除溢出标记，避免后续调用误判为“错误处理中”。

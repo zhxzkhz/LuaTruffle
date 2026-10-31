@@ -107,7 +107,12 @@ public final class LuaThread extends LuaValue {
     public static final class DebugStacks {
         final java.util.List<com.zhhz.truffle.lua.vm.VmFrame> vmFrames = new java.util.ArrayList<>();
         final java.util.List<com.zhhz.truffle.lua.vm.LuaVm> vmContainers = new java.util.ArrayList<>();
-        final java.util.List<com.oracle.truffle.api.nodes.RootNode> builtinRoots = new java.util.ArrayList<>();
+
+        /**
+         * 当前正在执行的内建（C 函数）RootNode。内建调用是严格嵌套的，只需要栈顶，
+         * 因此用“进入时返回旧值、退出时恢复”的单指针代替每调用的 ArrayList 增删。
+         */
+        com.oracle.truffle.api.nodes.RootNode currentBuiltinRoot;
 
         /**
          * 活跃的 AST 帧（按进入顺序，栈顶为最内层）。traceback 需要知道某一层是否由
