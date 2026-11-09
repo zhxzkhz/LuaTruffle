@@ -136,6 +136,11 @@ public final class LuaInvokeNode extends LuaExpressionNode {
             frameArguments[0] = luaFunction;
             return luaCallNode.execute(luaFunction, frameArguments);
         }
+        // 内建（C 函数）：直连 BuiltinRootNode，跳过 interop 与一次数组复制。
+        if (functionValue instanceof LuaFunction builtinFunction && isBuiltinRootCallTarget(builtinFunction)) {
+            frameArguments[0] = builtinFunction;
+            return luaCallNode.execute(builtinFunction, frameArguments);
+        }
 
         Object[] finalArguments = null;
         if (frameArguments.length > 1) {
@@ -236,28 +241,23 @@ public final class LuaInvokeNode extends LuaExpressionNode {
                 && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode;
     }
 
+    private static boolean isBuiltinRootCallTarget(LuaFunction function) {
+        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
+                && rct.getRootNode() instanceof com.zhhz.truffle.lua.builtins.BuiltinRootNode;
+    }
+
     /**
-     * 非 Lua 调用的派发（内建函数、宿主可执行对象、实例化）：走 InteropLibrary，
-     * 并记录调用点，供内建函数的参数错误消息解析函数名。
+     * 非 Lua 调用的派发（宿主可执行对象、实例化等）：走 InteropLibrary。
+     * 内建函数已在上面直连，参数错误消息所需的调用点由 {@code LuaTypesUtil.activeCallSite()}
+     * 在冷路径从栈上恢复。
      */
     private Object dispatchInteropCall(Object functionValue, Object[] finalArguments, boolean instantiate) {
-        com.zhhz.truffle.lua.runtime.LuaContext callContext =
-                com.zhhz.truffle.lua.runtime.LuaContext.get(this);
-        com.oracle.truffle.api.nodes.Node previousCallSite =
-                callContext != null ? callContext.getPendingCallSite() : null;
-        if (callContext != null) {
-            callContext.setPendingCallSite(this);
-        }
         try {
             return instantiate
                     ? execInstantiate(functionValue, finalArguments)
                     : execReturn(functionValue, finalArguments);
         } catch (ArityException | UnsupportedTypeException | UnsupportedMessageException e) {
             throw LuaException.undefinedFunction(this, e);
-        } finally {
-            if (callContext != null) {
-                callContext.setPendingCallSite(previousCallSite);
-            }
         }
     }
 

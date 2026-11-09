@@ -103,6 +103,13 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
             arguments[0] = luaFunction;
             return luaCallNode.execute(luaFunction, arguments);
         }
+        // 内建（C 函数）：非尾调用同样可以直连其 BuiltinRootNode，跳过 interop 与
+        // LuaFunction.invoke 的数组复制；尾调用仍走原路径（C 函数不做 TCO）。
+        if (!tailCall && functionValue instanceof LuaFunction builtinFunction
+                && isBuiltinRootCallTarget(builtinFunction)) {
+            arguments[0] = builtinFunction;
+            return luaCallNode.execute(builtinFunction, arguments);
+        }
 
         if (tailCall) {
             return dispatchCall(functionValue, arguments);
@@ -117,6 +124,11 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
     private static boolean isLuaRootCallTarget(LuaFunction function) {
         return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
                 && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode;
+    }
+
+    private static boolean isBuiltinRootCallTarget(LuaFunction function) {
+        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
+                && rct.getRootNode() instanceof com.zhhz.truffle.lua.builtins.BuiltinRootNode;
     }
 
     @ExplodeLoop
@@ -196,22 +208,10 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
                 && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode) {
             throw new LuaTailCallException(luaFunction, finalArguments);
         }
-        // 记录调用点，供内建函数的参数错误消息解析方法名与 "bad self" 语义。
-        com.zhhz.truffle.lua.runtime.LuaContext callContext =
-                com.zhhz.truffle.lua.runtime.LuaContext.get(this);
-        com.oracle.truffle.api.nodes.Node previousCallSite =
-                callContext != null ? callContext.getPendingCallSite() : null;
-        if (callContext != null) {
-            callContext.setPendingCallSite(this);
-        }
         try {
             return execReturn(functionValue, finalArguments);
         } catch (ArityException | UnsupportedTypeException | UnsupportedMessageException e) {
             throw LuaException.undefinedFunction(this, e);
-        } finally {
-            if (callContext != null) {
-                callContext.setPendingCallSite(previousCallSite);
-            }
         }
     }
 

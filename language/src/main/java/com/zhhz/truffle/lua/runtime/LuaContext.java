@@ -1211,35 +1211,6 @@ public final class LuaContext {
     }
 
     // =================================================================================
-    // 调用点追踪（用于参数错误消息里复刻 luaL_argerror / getinfo "n" 的命名行为）
-    // =================================================================================
-    private com.oracle.truffle.api.nodes.Node pendingCallSite;
-    private com.oracle.truffle.api.nodes.Node activeCallSite;
-
-    public com.oracle.truffle.api.nodes.Node getPendingCallSite() {
-        return pendingCallSite;
-    }
-
-    public void setPendingCallSite(com.oracle.truffle.api.nodes.Node node) {
-        this.pendingCallSite = node;
-    }
-
-    /** 取出并清空“待消费”的调用点（内建函数进入时调用）。 */
-    public com.oracle.truffle.api.nodes.Node takePendingCallSite() {
-        com.oracle.truffle.api.nodes.Node node = pendingCallSite;
-        pendingCallSite = null;
-        return node;
-    }
-
-    public com.oracle.truffle.api.nodes.Node getActiveCallSite() {
-        return activeCallSite;
-    }
-
-    public void setActiveCallSite(com.oracle.truffle.api.nodes.Node node) {
-        this.activeCallSite = node;
-    }
-
-    // =================================================================================
     // 调用深度限制 / 栈溢出（复刻标准 Lua 的 "stack overflow" 与 "C stack overflow"）
     // =================================================================================
 

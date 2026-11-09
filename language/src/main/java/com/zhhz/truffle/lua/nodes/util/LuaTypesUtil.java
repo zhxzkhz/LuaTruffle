@@ -314,11 +314,45 @@ public final class LuaTypesUtil {
         return "bad argument #" + arg + " to '" + name + "' (" + message + ")";
     }
 
-    /** 当前正在执行的内建函数所对应的调用点（由 LuaInvokeNode/LuaMethodCallNode 记录）。 */
+    /**
+     * 当前正在执行的内建（C 函数）所对应的 Lua 调用点。
+     *
+     * <p>只在参数错误、assert 失败等冷路径调用。栈帧 0 是内建函数自身，其
+     * {@code getCallNode()} 为空；调用点在下一帧的 call node 父链上，沿父链找回
+     * {@code LuaMethodCallNode}/{@code LuaInvokeNode}。这样热路径无需维护
+     * pending/active 调用点状态。
+     */
     public static com.oracle.truffle.api.nodes.Node activeCallSite() {
-        com.zhhz.truffle.lua.runtime.LuaContext context =
-                com.zhhz.truffle.lua.runtime.LuaContext.get(null);
-        return context != null ? context.getActiveCallSite() : null;
+        com.oracle.truffle.api.nodes.Node[] found = {null};
+        int[] frameIndex = {0};
+        try {
+            com.oracle.truffle.api.Truffle.getRuntime().iterateFrames(frameInstance -> {
+                int index = frameIndex[0]++;
+                // 帧 0 是当前内建函数自身的帧，其 getCallNode() 为空；真正调用该内建的
+                // 调用点在下一帧的 call node 父链上。若下一帧也是内建帧（内建调用内建），
+                // 父链上不会出现 Lua 调用节点，自然回退到旧的命名逻辑。
+                if (index == 0) {
+                    return null;
+                }
+                if (index > 1) {
+                    return Boolean.TRUE;
+                }
+                com.oracle.truffle.api.nodes.Node node = frameInstance.getCallNode();
+                int depth = 0;
+                while (node != null && depth++ < 16) {
+                    if (node instanceof com.zhhz.truffle.lua.nodes.expression.LuaMethodCallNode
+                            || node instanceof com.zhhz.truffle.lua.nodes.expression.LuaInvokeNode) {
+                        found[0] = node;
+                        break;
+                    }
+                    node = node.getParent();
+                }
+                return Boolean.TRUE;
+            });
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        return found[0];
     }
 
 
