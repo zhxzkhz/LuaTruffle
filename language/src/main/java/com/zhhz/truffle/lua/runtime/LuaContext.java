@@ -1311,10 +1311,10 @@ public final class LuaContext {
     }
 
     /** 记录一个 AST 帧进入（供 traceback 判定尾调用链）。 */
-    public void pushAstFrame(com.oracle.truffle.api.nodes.Node root, boolean tailEntry) {
+    public void pushAstFrame(boolean tailEntry) {
         LuaThread thread = currentThread();
         if (thread != null) {
-            thread.pushAstFrame((com.oracle.truffle.api.nodes.RootNode) root, tailEntry);
+            thread.pushAstFrame(tailEntry);
         }
     }
 

@@ -1553,10 +1553,10 @@ public final class DebugLibrary {
             LuaFrameInfo info = toFrameInfo(frameInstance);
             boolean tailEntry = false;
             if (info.isLuaFrame()) {
+                // AST 帧与 Truffle 帧按展开顺序一一对应：从最内层开始依次对应
+                // 线程上记录的深度位置，只有尾调用进入的帧需要额外标记。
                 if (astIndex[0] >= 0) {
-                    if (thread.astFrameRoot(astIndex[0]) == info.frameRoot()) {
-                        tailEntry = thread.astFrameIsTailEntry(astIndex[0]);
-                    }
+                    tailEntry = thread.astFrameIsTailEntry(astIndex[0]);
                     astIndex[0]--;
                 }
             }

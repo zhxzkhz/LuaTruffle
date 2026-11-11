@@ -121,7 +121,7 @@ public final class LuaAstRootNode extends LuaRootNode {
             // （参考实现 CallInfo.istailcall），不能只在钩子活跃时记录。
             boolean tailEntry = thread.takePendingTailCall();
             context.enterLuaCall(this);
-            thread.pushAstFrame(this, tailEntry);
+            thread.pushAstFrame(tailEntry);
             // 与参考实现一致：call 钩子在函数帧建立之后触发，
             // 因此钩子内 debug.getinfo(2) 看到的是被调用的函数（而不是调用点）。
             // 由尾调用进入时报告 "tail call"（ldo.c:callhook 检查前一条指令）。

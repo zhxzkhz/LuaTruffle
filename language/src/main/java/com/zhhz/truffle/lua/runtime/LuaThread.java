@@ -115,13 +115,18 @@ public final class LuaThread extends LuaValue {
         com.oracle.truffle.api.nodes.RootNode currentBuiltinRoot;
 
         /**
-         * 活跃的 AST 帧（按进入顺序，栈顶为最内层）。traceback 需要知道某一层是否由
-         * 尾调用进入（参考实现 CallInfo.istailcall），而 Truffle 帧本身不携带该信息，
-         * 因此在 AST 根节点进入/退出时平行记录。用数组避免热路径上的分配。
+         * 活跃 AST 帧的深度。traceback 按 Truffle 帧的展开顺序与深度位置一一对应，
+         * 因此热路径只需要维护一个计数器，不必逐帧保存 RootNode。
          */
-        com.oracle.truffle.api.nodes.RootNode[] astRoots = new com.oracle.truffle.api.nodes.RootNode[16];
-        boolean[] astTailEntries = new boolean[16];
         int astDepth;
+
+        /**
+         * 由尾调用进入的活跃帧深度（升序，栈顶在末尾）。参考实现用 CallInfo.istailcall
+         * 标记尾调用帧，而 Truffle 帧本身不携带该信息；尾调用远少于普通调用，因此只
+         * 记录这些深度，让每调用的进入/退出只剩一次自增/自减和一次比较。
+         */
+        int[] tailEntryDepths = new int[4];
+        int tailEntryCount;
     }
 
     private final DebugStacks debugStacks = new DebugStacks();
@@ -130,23 +135,35 @@ public final class LuaThread extends LuaValue {
         return debugStacks;
     }
 
-    public void pushAstFrame(com.oracle.truffle.api.nodes.RootNode root, boolean tailEntry) {
+    public void pushAstFrame(boolean tailEntry) {
         DebugStacks stacks = debugStacks;
-        if (stacks.astDepth == stacks.astRoots.length) {
-            int capacity = stacks.astDepth * 2;
-            stacks.astRoots = java.util.Arrays.copyOf(stacks.astRoots, capacity);
-            stacks.astTailEntries = java.util.Arrays.copyOf(stacks.astTailEntries, capacity);
+        int depth = stacks.astDepth++;
+        if (tailEntry) {
+            pushTailEntryDepth(stacks, depth);
         }
-        stacks.astRoots[stacks.astDepth] = root;
-        stacks.astTailEntries[stacks.astDepth] = tailEntry;
-        stacks.astDepth++;
+    }
+
+    @com.oracle.truffle.api.CompilerDirectives.TruffleBoundary
+    private static void pushTailEntryDepth(DebugStacks stacks, int depth) {
+        int count = stacks.tailEntryCount;
+        int[] depths = stacks.tailEntryDepths;
+        if (count == depths.length) {
+            stacks.tailEntryDepths = java.util.Arrays.copyOf(depths, count * 2);
+            depths = stacks.tailEntryDepths;
+        }
+        depths[count] = depth;
+        stacks.tailEntryCount = count + 1;
     }
 
     public void popAstFrame() {
         DebugStacks stacks = debugStacks;
         if (stacks.astDepth > 0) {
-            stacks.astDepth--;
-            stacks.astRoots[stacks.astDepth] = null;
+            int depth = --stacks.astDepth;
+            int count = stacks.tailEntryCount;
+            // 尾调用帧退出时同步移除标记；普通帧的退出只做一次比较。
+            if (count > 0 && stacks.tailEntryDepths[count - 1] == depth) {
+                stacks.tailEntryCount = count - 1;
+            }
         }
     }
 
@@ -159,12 +176,18 @@ public final class LuaThread extends LuaValue {
         return debugStacks.vmFrames;
     }
 
-    public com.oracle.truffle.api.nodes.RootNode astFrameRoot(int index) {
-        return debugStacks.astRoots[index];
-    }
-
     public boolean astFrameIsTailEntry(int index) {
-        return debugStacks.astTailEntries[index];
+        DebugStacks stacks = debugStacks;
+        for (int i = stacks.tailEntryCount - 1; i >= 0; i--) {
+            int depth = stacks.tailEntryDepths[i];
+            if (depth == index) {
+                return true;
+            }
+            if (depth < index) {
+                break;
+            }
+        }
+        return false;
     }
 
     public Object getHookFunction() { return hookFunction; }
