@@ -31,9 +31,20 @@ public final class LuaMultiAssignmentNode extends LuaStatementNode {
     @Children
     private final LuaExpressionNode[] sourceNodes;
 
+    /** 是否存在表写入目标；纯局部/upvalue 赋值不需要 preparedTargets 数组。 */
+    private final boolean hasTableDestination;
+
     public LuaMultiAssignmentNode(LuaWriteVariableNode[] destinationNodes, LuaExpressionNode[] sourceValuesNode) {
         this.destinationNodes = destinationNodes;
         this.sourceNodes = sourceValuesNode;
+        boolean tableDestination = false;
+        for (LuaWriteVariableNode destination : destinationNodes) {
+            if (destination instanceof LuaWriteTableNode) {
+                tableDestination = true;
+                break;
+            }
+        }
+        this.hasTableDestination = tableDestination;
     }
 
     /**
@@ -43,6 +54,22 @@ public final class LuaMultiAssignmentNode extends LuaStatementNode {
     @Override
     @ExplodeLoop
     public void executeVoid(VirtualFrame frame) {
+        // 最常见形态（local x = expr / x = expr / 函数定义）：单源单目标。
+        // 直接取第一个值写入，省掉前缀数组、collect 结果数组与 preparedTargets 数组。
+        if (destinationNodes.length == 1 && sourceNodes.length == 1) {
+            Object lastResult = this.sourceNodes[0].executeMultiValue(frame);
+            if (lastResult == null) {
+                throw new IllegalStateException("unexpected array or null in multi-assignment");
+            }
+            Object value = LuaMultiValue.firstValue(lastResult);
+            if (destinationNodes[0] instanceof LuaWriteTableNode tableWrite) {
+                tableWrite.writePrepared(frame, tableWrite.prepareTarget(frame), value);
+            } else {
+                destinationNodes[0].execute(frame, value);
+            }
+            return;
+        }
+
         final Object[] sourceValues;
         int srcLen = sourceNodes.length;
         // --- 1. 计算右侧值的数组 ---
@@ -70,10 +97,12 @@ public final class LuaMultiAssignmentNode extends LuaStatementNode {
 
         }
 
-        Object[] preparedTargets = new Object[destinationNodes.length];
-        for (int i = 0; i < destinationNodes.length; i++) {
-            if (destinationNodes[i] instanceof LuaWriteTableNode tableWrite) {
-                preparedTargets[i] = tableWrite.prepareTarget(frame);
+        Object[] preparedTargets = hasTableDestination ? new Object[destinationNodes.length] : null;
+        if (hasTableDestination) {
+            for (int i = 0; i < destinationNodes.length; i++) {
+                if (destinationNodes[i] instanceof LuaWriteTableNode tableWrite) {
+                    preparedTargets[i] = tableWrite.prepareTarget(frame);
+                }
             }
         }
 
