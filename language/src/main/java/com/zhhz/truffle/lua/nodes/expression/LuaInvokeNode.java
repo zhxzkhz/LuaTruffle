@@ -76,9 +76,9 @@ public final class LuaInvokeNode extends LuaExpressionNode {
         boolean instantiate = false;
         boolean notCallable = false;
 
-        if (!library.isExecutable(functionValue)) {
+        if (!(functionValue instanceof LuaFunction) && !library.isExecutable(functionValue)) {
             Object metamethod = metatableNode.lookup(functionValue, LuaMetatables.__CALL);
-            if (metamethod == null || !library.isExecutable(metamethod)) {
+            if (metamethod == null || (!(metamethod instanceof LuaFunction) && !library.isExecutable(metamethod))) {
                 // import() 导入的宿主 Java 类：调用即实例化（Date() -> new Date(...)）
                 if (library.isInstantiable(functionValue)) {
                     instantiate = true;
@@ -235,15 +235,13 @@ public final class LuaInvokeNode extends LuaExpressionNode {
         return result;
     }
 
-    /** 以 CallTarget 的根节点区分 Lua 函数与内建（C）函数。 */
+    /** 使用 {@link LuaFunction} 构造期缓存的 CallTarget 种类，避免每次调用重新检查根节点。 */
     private static boolean isLuaRootCallTarget(LuaFunction function) {
-        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
-                && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode;
+        return function.getCallTargetKind() == LuaFunction.CALL_TARGET_LUA;
     }
 
     private static boolean isBuiltinRootCallTarget(LuaFunction function) {
-        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
-                && rct.getRootNode() instanceof com.zhhz.truffle.lua.builtins.BuiltinRootNode;
+        return function.getCallTargetKind() == LuaFunction.CALL_TARGET_BUILTIN;
     }
 
     /**

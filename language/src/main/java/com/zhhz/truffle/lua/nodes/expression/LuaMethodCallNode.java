@@ -89,26 +89,27 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
         Object functionValue = unpackResult(
                 LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
 
-        if (!library.isExecutable(functionValue)) {
+        // Lua 函数：直接走专用调用节点，省掉 InteropLibrary 分发与一次额外的数组复制。
+        // 所有 LuaFunction 都通过 interop 报告 isExecutable() == true，因此这里可以
+        // 先按种类派发，只有非 LuaFunction 才需要查询 interop。
+        if (functionValue instanceof LuaFunction luaFunction) {
+            int kind = luaFunction.getCallTargetKind();
+            if (kind == LuaFunction.CALL_TARGET_LUA) {
+                if (tailCall) {
+                    throw new LuaTailCallException(luaFunction, arguments);
+                }
+                arguments[0] = luaFunction;
+                return luaCallNode.execute(luaFunction, arguments);
+            }
+            // 内建（C 函数）：非尾调用同样可以直连其 BuiltinRootNode，跳过 interop 与
+            // LuaFunction.invoke 的数组复制；尾调用仍走原路径（C 函数不做 TCO）。
+            if (!tailCall && kind == LuaFunction.CALL_TARGET_BUILTIN) {
+                arguments[0] = luaFunction;
+                return luaCallNode.execute(luaFunction, arguments);
+            }
+        } else if (!library.isExecutable(functionValue)) {
             String message = getMessage(functionValue);
             throw LuaException.runtimeError(message, this);
-        }
-
-        // Lua 函数：直接走专用调用节点，省掉 InteropLibrary 分发与一次额外的数组复制。
-        LuaFunction luaFunction = functionValue instanceof LuaFunction lf && isLuaRootCallTarget(lf) ? lf : null;
-        if (luaFunction != null) {
-            if (tailCall) {
-                throw new LuaTailCallException(luaFunction, arguments);
-            }
-            arguments[0] = luaFunction;
-            return luaCallNode.execute(luaFunction, arguments);
-        }
-        // 内建（C 函数）：非尾调用同样可以直连其 BuiltinRootNode，跳过 interop 与
-        // LuaFunction.invoke 的数组复制；尾调用仍走原路径（C 函数不做 TCO）。
-        if (!tailCall && functionValue instanceof LuaFunction builtinFunction
-                && isBuiltinRootCallTarget(builtinFunction)) {
-            arguments[0] = builtinFunction;
-            return luaCallNode.execute(builtinFunction, arguments);
         }
 
         if (tailCall) {
@@ -120,15 +121,9 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
         return dispatchCall(functionValue, callArguments);
     }
 
-    /** 以 CallTarget 的根节点区分 Lua 函数与内建（C）函数。 */
+    /** 使用 {@link LuaFunction} 构造期缓存的 CallTarget 种类，避免每次调用重新检查根节点。 */
     private static boolean isLuaRootCallTarget(LuaFunction function) {
-        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
-                && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode;
-    }
-
-    private static boolean isBuiltinRootCallTarget(LuaFunction function) {
-        return function.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
-                && rct.getRootNode() instanceof com.zhhz.truffle.lua.builtins.BuiltinRootNode;
+        return function.getCallTargetKind() == LuaFunction.CALL_TARGET_LUA;
     }
 
     @ExplodeLoop
@@ -204,8 +199,7 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
      */
     private Object dispatchCall(Object functionValue, Object[] finalArguments) {
         if (tailCall && functionValue instanceof LuaFunction luaFunction
-                && luaFunction.getCallTarget() instanceof com.oracle.truffle.api.RootCallTarget rct
-                && rct.getRootNode() instanceof com.zhhz.truffle.lua.nodes.LuaRootNode) {
+                && isLuaRootCallTarget(luaFunction)) {
             throw new LuaTailCallException(luaFunction, finalArguments);
         }
         try {

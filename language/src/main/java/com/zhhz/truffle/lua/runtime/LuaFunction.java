@@ -35,6 +35,39 @@ public final class LuaFunction extends LuaValue {
     private MaterializedFrame parentFrame;
     private final TruffleString name; // (可选) 用于调试和错误信息
 
+    /** {@link #callTarget} 的根节点种类：普通 Lua AST 函数。 */
+    public static final int CALL_TARGET_LUA = 1;
+    /** {@link #callTarget} 的根节点种类：内建（C 函数）实现。 */
+    public static final int CALL_TARGET_BUILTIN = 2;
+    /** {@link #callTarget} 的其他种类（字节码 VM 闭包、宿主包装等），走 interop 派发。 */
+    public static final int CALL_TARGET_OTHER = 0;
+
+    /**
+     * 构造期缓存的 {@link #callTarget} 根节点种类。
+     *
+     * <p>调用点（{@code LuaInvokeNode}/{@code LuaMethodCallNode}）每次派发都要区分
+     * Lua 函数、内建函数和其他可调用对象。{@code CallTarget} 是 final 字段且没有
+     * setter，因此种类在构造后不变，可以在这里算一次，热路径只比较一个 int。
+     */
+    private final int callTargetKind;
+
+    public int getCallTargetKind() {
+        return callTargetKind;
+    }
+
+    private static int classifyCallTarget(CallTarget callTarget) {
+        if (callTarget instanceof com.oracle.truffle.api.RootCallTarget rootCallTarget) {
+            com.oracle.truffle.api.nodes.RootNode rootNode = rootCallTarget.getRootNode();
+            if (rootNode instanceof com.zhhz.truffle.lua.nodes.LuaRootNode) {
+                return CALL_TARGET_LUA;
+            }
+            if (rootNode instanceof com.zhhz.truffle.lua.builtins.BuiltinRootNode) {
+                return CALL_TARGET_BUILTIN;
+            }
+        }
+        return CALL_TARGET_OTHER;
+    }
+
     /**
      * 此闭包捕获的 upvalue cell 数组，顺序与 {@code LuaRootNode.getUpvalueDescriptors()} 一致。
      * 每个元素是一个 {@link LuaCell}（被捕获变量的共享单元）。未捕获任何 upvalue 时为空数组。
@@ -92,6 +125,7 @@ public final class LuaFunction extends LuaValue {
     public LuaFunction(Shape shape, CallTarget callTarget, MaterializedFrame parentFrame, TruffleString name) {
         super(shape);
         this.callTarget = callTarget;
+        this.callTargetKind = classifyCallTarget(callTarget);
         this.parentFrame = parentFrame;
         this.name = name;
     }
@@ -99,6 +133,7 @@ public final class LuaFunction extends LuaValue {
     public LuaFunction(Shape shape, CallTarget callTarget) {
         super(shape);
         this.callTarget = callTarget;
+        this.callTargetKind = classifyCallTarget(callTarget);
         this.name = null;
     }
 
