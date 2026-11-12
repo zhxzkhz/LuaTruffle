@@ -87,14 +87,24 @@ public final class LuaReturnNode extends LuaStatementNode {
      * 这样做消除了循环计数器检查和跳转的开销，极大提升了性能。
      */
     @Override
-    @ExplodeLoop
     public void executeVoid(VirtualFrame frame) {
+        throw LuaReturnException.withResult(evaluateReturn(frame));
+    }
+
+    /**
+     * 求值 return 语句的返回值，但不像 {@link #executeVoid} 那样抛出控制流异常。
+     *
+     * <p>供函数体只有一条 {@code return} 的根节点直接返回，省掉一次
+     * {@link LuaReturnException} 分配与抛出/捕获。
+     */
+    @ExplodeLoop
+    public Object evaluateReturn(VirtualFrame frame) {
 
         int argCount = this.returnExpressions.length;
 
         // 优化：无参 return 直接处理（返回零个值）
         if (argCount == 0) {
-            throw LuaReturnException.withResult(LuaMultiValue.EMPTY);
+            return LuaMultiValue.EMPTY;
         }
 
         // 快速路径：单返回值 (最常见情况，如 return fib(n-1) + fib(n-2))
@@ -107,14 +117,14 @@ public final class LuaReturnNode extends LuaStatementNode {
             if (result instanceof LuaMultiValue multiValue) {
                 Object[] values = multiValue.values();
                 if (values.length == 0) {
-                    throw LuaReturnException.withResult(LuaMultiValue.EMPTY);
+                    return LuaMultiValue.EMPTY;
                 }
                 if (values.length == 1) {
-                    throw LuaReturnException.withResult(values[0]);
+                    return values[0];
                 }
-                throw LuaReturnException.withResult(multiValue);
+                return multiValue;
             }
-            throw LuaReturnException.withResult(result);
+            return result;
         }
 
         // 多返回值路径
@@ -136,14 +146,13 @@ public final class LuaReturnNode extends LuaStatementNode {
         Object[] finalArguments = LuaMultiValue.collect(prefixArgs, lastResult);
 
         if (finalArguments.length == 0) {
-            throw LuaReturnException.withResult(LuaMultiValue.EMPTY);
+            return LuaMultiValue.EMPTY;
         }
         if (finalArguments.length == 1) {
-            throw LuaReturnException.withResult(finalArguments[0]);
+            return finalArguments[0];
         }
 
-        throw LuaReturnException.withResult(new LuaMultiValue(finalArguments));
-
+        return new LuaMultiValue(finalArguments);
     }
 
     /**

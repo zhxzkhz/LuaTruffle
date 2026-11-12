@@ -47,6 +47,7 @@ import com.oracle.truffle.api.nodes.IndirectCallNode;
 import com.oracle.truffle.api.source.SourceSection;
 import com.oracle.truffle.api.strings.TruffleString;
 import com.zhhz.truffle.lua.LuaLanguage;
+import com.zhhz.truffle.lua.nodes.controlflow.LuaBlockNode;
 import com.zhhz.truffle.lua.nodes.controlflow.LuaReturnException;
 import com.zhhz.truffle.lua.runtime.LuaFunction;
 import com.zhhz.truffle.lua.runtime.LuaLineHook;
@@ -138,7 +139,14 @@ public final class LuaAstRootNode extends LuaRootNode {
         boolean tailExit = false;
         try {
             try {
-                bodyNode.executeVoid(frame);
+                if (bodyNode instanceof LuaBlockNode block) {
+                    Object directResult = block.executeVoidOrReturnDirect(frame);
+                    if (directResult != null) {
+                        return directResult;
+                    }
+                } else {
+                    bodyNode.executeVoid(frame);
+                }
             } catch (LuaReturnException e) {
                 return e.getResult();
             } catch (LuaTailCallException e) {

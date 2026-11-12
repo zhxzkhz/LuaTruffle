@@ -108,6 +108,42 @@ public final class LuaBlockNode extends LuaStatementNode {
         executeVoidSlowPath(frame);
     }
 
+    /**
+     * 执行本块，并对末尾的 {@code return} 做直接求值。
+     *
+     * <p>当最后一条语句是 {@link LuaReturnNode}，或是一个只包含单条 {@code return}
+     * 的纯语句块时，直接返回其求值结果，省掉一次 {@link LuaReturnException} 的
+     * 分配与抛出/捕获。函数体总是被包装成 {@code {序言, 用户块}}，因此该快速路径
+     * 覆盖了“参数赋值 + 单条 return”的常见函数体。
+     *
+     * @return return 语句的结果；块正常执行完毕（没有执行 return）时返回 {@code null}
+     */
+    @ExplodeLoop
+    public Object executeVoidOrReturnDirect(VirtualFrame frame) {
+        if (hasCloseOrLabels) {
+            executeVoidSlowPath(frame);
+            return null;
+        }
+        if (statements.length == 0) {
+            return null;
+        }
+        for (int i = 0; i < statements.length - 1; i++) {
+            statements[i].executeVoid(frame);
+        }
+        LuaStatementNode last = statements[statements.length - 1];
+        LuaReturnNode directReturn = last instanceof LuaReturnNode returnNode ? returnNode : null;
+        if (directReturn == null && last instanceof LuaBlockNode inner && !inner.hasCloseOrLabels
+                && inner.statements.length == 1
+                && inner.statements[0] instanceof LuaReturnNode returnNode) {
+            directReturn = returnNode;
+        }
+        if (directReturn != null) {
+            return directReturn.evaluateReturn(frame);
+        }
+        last.executeVoid(frame);
+        return null;
+    }
+
     @com.oracle.truffle.api.CompilerDirectives.TruffleBoundary
     private Integer labelTarget(TruffleString label) {
         return labelTargets.get(label);
