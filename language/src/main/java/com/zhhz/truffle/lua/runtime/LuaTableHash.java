@@ -40,6 +40,13 @@ final class LuaTableHash {
     private int size;
     private int modCount;
 
+    /**
+     * 已出现过的键的 64 位指纹（{@code 1L << hash}）。只增不减：删除键后对应位仍保留，
+     * 因此 {@link #mightContain(int)} 返回 {@code false} 一定表示键不存在，
+     * 可以安全地跳过桶数组访问（方法查找的实例表几乎总是未命中）。
+     */
+    private long keyMask;
+
     LuaTableHash() {
         this(0);
     }
@@ -208,6 +215,25 @@ final class LuaTableHash {
         return entry == null ? fallback : entry.value;
     }
 
+    /** 已算好哈希的 TruffleString 读取：避免同一键在快路径里重复计算哈希。 */
+    Object getOrDefault(TruffleString key, int hash, Object fallback) {
+        Entry entry = findEntry(key, hash);
+        return entry == null ? fallback : entry.value;
+    }
+
+    /** TruffleString 的规范化哈希（与 {@link #hash(Object)} 对字符串的处理一致）。 */
+    static int stringHash(TruffleString key) {
+        return spread(key.hashCode());
+    }
+
+    /**
+     * 负向过滤：返回 {@code false} 时表中一定没有该哈希对应的键。
+     * 由于指纹只增不减，删除键不会造成假阴性。
+     */
+    boolean mightContain(int hash) {
+        return (keyMask & (1L << hash)) != 0;
+    }
+
     /** 整数键的读取：跳过 {@code Long} 装箱与 {@link #hash(Object)} 的类型分派。 */
     Object getOrDefault(long key, Object fallback) {
         Entry entry = findEntry(key, spread((int) (key ^ (key >>> 32))));
@@ -234,6 +260,7 @@ final class LuaTableHash {
         if (size + 1 > (buckets.length * 3) >> 2) {
             resize();
         }
+        keyMask |= 1L << hash;
         int bucket = (buckets.length - 1) & hash;
         buckets[bucket] = new Entry(key, hash, value, buckets[bucket]);
         size++;

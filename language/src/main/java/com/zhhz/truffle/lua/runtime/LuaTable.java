@@ -105,6 +105,13 @@ public final class LuaTable extends LuaValue {
     private int indexVersion;
 
     /**
+     * 本表作为元表时，其 {@code __index} 字段的缓存。方法调用先用它拿到类表，
+     * 省掉对元表的一次哈希查找；{@code __index} 写入或弱模式变化时失效。
+     */
+    private Object cachedIndexValue;
+    private boolean cachedIndexValid;
+
+    /**
      * 创建一个新的、空的 LuaTable。
      */
     public LuaTable(Shape shape) {
@@ -251,6 +258,53 @@ public final class LuaTable extends LuaValue {
         return indexVersion;
     }
 
+    /**
+     * 本表作为元表时的 {@code __index} 字段值（缓存）。
+     *
+     * <p>弱值表不缓存：缓存会强引用本应可回收的值，破坏 {@code __mode='v'} 语义。
+     */
+    public Object getCachedIndexValue() {
+        if (weakValues) {
+            return rawget(LuaMetatables.__INDEX, DynamicObjectLibrary.getUncached());
+        }
+        if (!cachedIndexValid) {
+            cachedIndexValue = rawget(LuaMetatables.__INDEX, DynamicObjectLibrary.getUncached());
+            cachedIndexValid = true;
+        }
+        return cachedIndexValue;
+    }
+
+    /**
+     * 方法调用的专用查找快路径。
+     *
+     * <p>Lua 的 {@code obj:method()} 在实例表上几乎总是未命中（方法定义在
+     * {@code __index} 指向的类表里），因此这里先用哈希指纹确认实例没有同名键，
+     * 再直接到缓存的 {@code __index} 类表里做一次原始查找。解析不了的情况
+     * （实例可能覆盖了方法、{@code __index} 是函数、类表里也没有、元表链更深等）
+     * 返回 {@code null}，由调用方回退到完整的 {@code readUncached} 路径。
+     */
+    public Object lookupMethodForCall(TruffleString key) {
+        LuaTableHash hash = this.hashPart;
+        int h = LuaTableHash.stringHash(key);
+        if (hash == null || !hash.mightContain(h)) {
+            LuaTable metatable = getMetatable();
+            if (metatable == null) {
+                return LuaNil.SINGLETON;
+            }
+            Object indexValue = metatable.getCachedIndexValue();
+            if (indexValue instanceof LuaTable classTable) {
+                LuaTableHash classHash = classTable.hashPart;
+                if (classHash != null) {
+                    Object value = classHash.getOrDefault(key, h, LuaNil.SINGLETON);
+                    if (value != LuaNil.SINGLETON) {
+                        return unwrapWeak(value);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     public Object rawget(long key) {
         return rawget(key, DynamicObjectLibrary.getUncached());
     }
@@ -271,6 +325,7 @@ public final class LuaTable extends LuaValue {
         Object normalizedKey = normalizePropertyKey(key, arrayIndex);
         if (normalizedKey == LuaMetatables.__INDEX || LuaMetatables.__INDEX.equals(normalizedKey)) {
             indexVersion++;
+            cachedIndexValid = false;
         }
         if (arrayIndex > 0 && shouldUseArrayPart(arrayIndex)) {
             arrayRawSet(arrayIndex, value);
@@ -409,6 +464,7 @@ public final class LuaTable extends LuaValue {
 
         if ("__index".equals(member)) {
             this.indexVersion++;
+            this.cachedIndexValid = false;
         }
         // 2. 写入（宿主 null 统一存成 Lua nil）
         if (this.hashPart == null) {
@@ -627,6 +683,8 @@ public final class LuaTable extends LuaValue {
      */
     @TruffleBoundary
     void updateWeakMode(LuaTable metatable) {
+        // 弱模式会改变值的包装方式（强引用 <-> WeakReference），缓存的 __index 可能失效。
+        cachedIndexValid = false;
         String mode = "";
         if (metatable != null) {
             Object modeValue = metatable.rawget(LuaMetatables.__MODE);

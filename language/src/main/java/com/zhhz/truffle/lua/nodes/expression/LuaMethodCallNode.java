@@ -16,6 +16,7 @@ import com.zhhz.truffle.lua.nodes.LuaExpressionNode;
 import com.zhhz.truffle.lua.nodes.access.LuaReadTableNode;
 import com.zhhz.truffle.lua.runtime.LuaFunction;
 import com.zhhz.truffle.lua.runtime.LuaMultiValue;
+import com.zhhz.truffle.lua.runtime.LuaTable;
 import com.zhhz.truffle.lua.runtime.LuaTailCallException;
 import com.zhhz.truffle.lua.runtime.LuaValue;
 
@@ -86,8 +87,17 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
         }
 
         // 方法查找发生在实参求值之后（与标准 Lua 的 SELF 指令顺序一致）。
-        Object functionValue = unpackResult(
-                LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
+        // 快路径：实例表没有同名键时直接查缓存的 __index 类表，省掉两次哈希查找；
+        // 解析不了（实例覆盖、__index 是函数、更深的链等）再回退完整路径。
+        Object functionValue;
+        if (receiverValue instanceof LuaTable table && methodKey instanceof TruffleString name) {
+            Object fast = table.lookupMethodForCall(name);
+            functionValue = fast != null
+                    ? fast
+                    : unpackResult(LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
+        } else {
+            functionValue = unpackResult(LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
+        }
 
         // Lua 函数：直接走专用调用节点，省掉 InteropLibrary 分发与一次额外的数组复制。
         // 所有 LuaFunction 都通过 interop 报告 isExecutable() == true，因此这里可以
