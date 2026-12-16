@@ -382,6 +382,35 @@ public class LuaIntegrationTest extends AbstractLuaTest {
     }
 
     @Test
+    public void testMethodCallLookupChainAndCacheInvalidation() {
+        assertTrue(eval("""
+                local parent = { greet = function(self, x) return "parent:" .. x end }
+                local cls = setmetatable({}, { __index = parent })
+                local inst = setmetatable({}, { __index = cls })
+                local inherited = inst:greet("a")
+
+                local cls2 = {}
+                local inst2 = setmetatable({}, { __index = cls2 })
+                local missingOk = pcall(function() return inst2:foo() end)
+                rawset(cls2, "foo", function() return "foo" end)
+                local added = inst2:foo()
+                cls2.foo = function() return "updated" end
+                local updated = inst2:foo()
+                inst2.foo = function() return "own" end
+                local own = inst2:foo()
+                inst2.foo = nil
+                local restored = inst2:foo()
+
+                local cls3 = setmetatable({}, { __index = parent })
+                local inst3 = setmetatable({}, { __index = cls3 })
+                return inherited == "parent:a" and missingOk == false
+                    and added == "foo" and updated == "updated"
+                    and own == "own" and restored == "updated"
+                    and inst3:greet("b") == "parent:b"
+                """).asBoolean());
+    }
+
+    @Test
     public void testIndexMetamethodFunctionAndChain() {
         assertTrue(eval("""
                 local function get(o) return o.value end

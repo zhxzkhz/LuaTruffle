@@ -16,6 +16,7 @@ import com.zhhz.truffle.lua.nodes.LuaExpressionNode;
 import com.zhhz.truffle.lua.nodes.access.LuaReadTableNode;
 import com.zhhz.truffle.lua.runtime.LuaFunction;
 import com.zhhz.truffle.lua.runtime.LuaMultiValue;
+import com.zhhz.truffle.lua.runtime.LuaNil;
 import com.zhhz.truffle.lua.runtime.LuaTable;
 import com.zhhz.truffle.lua.runtime.LuaTailCallException;
 import com.zhhz.truffle.lua.runtime.LuaValue;
@@ -32,6 +33,13 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
     /** 是否处于尾调用位置（由 LuaReturnNode 在解析期标记）。 */
     private boolean tailCall;
 
+    // 方法查找的 1 项内联缓存：绝大多数调用点的 (类表, 方法名) 恒定，
+    // 命中即可跳过类表的哈希查找；类表增删键时按结构版本失效。
+    private LuaTable cachedClassTable;
+    private TruffleString cachedMethodName;
+    private int cachedClassModCount;
+    private Object cachedMethodValue;
+
     public LuaMethodCallNode(LuaExpressionNode receiverNode, LuaExpressionNode methodKeyNode, LuaExpressionNode[] argumentNodes) {
         this.receiverNode = receiverNode;
         this.methodKeyNode = methodKeyNode;
@@ -47,6 +55,12 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
 
     private Object unpackResult(Object result) {
         return LuaMultiValue.firstValue(result);
+    }
+
+    private void clearMethodCache() {
+        cachedClassTable = null;
+        cachedMethodName = null;
+        cachedMethodValue = null;
     }
 
     @Override
@@ -91,11 +105,38 @@ public final class LuaMethodCallNode extends LuaExpressionNode {
         // 解析不了（实例覆盖、__index 是函数、更深的链等）再回退完整路径。
         Object functionValue;
         if (receiverValue instanceof LuaTable table && methodKey instanceof TruffleString name) {
-            Object fast = table.lookupMethodForCall(name);
-            functionValue = fast != null
-                    ? fast
-                    : unpackResult(LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
+            Object indexTable = table.getMethodIndexTable(name);
+            if (indexTable instanceof LuaTable classTable) {
+                int mod = classTable.getHashModCount();
+                Object value;
+                if (cachedClassTable == classTable && cachedMethodName == name && cachedClassModCount == mod) {
+                    value = cachedMethodValue;
+                } else {
+                    value = classTable.rawget(name);
+                    if (value != LuaNil.SINGLETON) {
+                        cachedClassTable = classTable;
+                        cachedMethodName = name;
+                        cachedClassModCount = mod;
+                        cachedMethodValue = value;
+                    } else {
+                        clearMethodCache();
+                    }
+                }
+                if (value != LuaNil.SINGLETON) {
+                    functionValue = value;
+                } else {
+                    // 类表只有原始查找；方法可能来自类表的元表链，交给完整读取。
+                    functionValue = unpackResult(LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
+                }
+            } else if (indexTable == LuaNil.SINGLETON) {
+                clearMethodCache();
+                functionValue = LuaNil.SINGLETON;
+            } else {
+                clearMethodCache();
+                functionValue = unpackResult(LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
+            }
         } else {
+            clearMethodCache();
             functionValue = unpackResult(LuaReadTableNode.readUncached(this, receiverValue, methodKey, receiverNode.getErrorSuffix()));
         }
 

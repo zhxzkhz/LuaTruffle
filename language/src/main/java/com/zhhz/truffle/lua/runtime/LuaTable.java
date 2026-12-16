@@ -228,6 +228,11 @@ public final class LuaTable extends LuaValue {
         return rawget(key,DynamicObjectLibrary.getUncached());
     }
 
+    /** 单参数字符串读取快捷方式（走 TruffleString 特化，避免泛型分派）。 */
+    public Object rawget(TruffleString key) {
+        return rawget(key, DynamicObjectLibrary.getUncached());
+    }
+
     /**
      * 整数键的直接读取：跳过 {@code Long} 装箱与 {@link #toArrayIndex(Object)} 的类型分派。
      *
@@ -258,6 +263,11 @@ public final class LuaTable extends LuaValue {
         return indexVersion;
     }
 
+    /** 哈希部分的写入版本；调用点方法缓存据此失效。 */
+    public int getHashModCount() {
+        return hashPart == null ? 0 : hashPart.writeVersion();
+    }
+
     /**
      * 本表作为元表时的 {@code __index} 字段值（缓存）。
      *
@@ -275,15 +285,14 @@ public final class LuaTable extends LuaValue {
     }
 
     /**
-     * 方法调用的专用查找快路径。
+     * 解析方法调用的 {@code __index} 目标表。
      *
-     * <p>Lua 的 {@code obj:method()} 在实例表上几乎总是未命中（方法定义在
-     * {@code __index} 指向的类表里），因此这里先用哈希指纹确认实例没有同名键，
-     * 再直接到缓存的 {@code __index} 类表里做一次原始查找。解析不了的情况
-     * （实例可能覆盖了方法、{@code __index} 是函数、类表里也没有、元表链更深等）
-     * 返回 {@code null}，由调用方回退到完整的 {@code readUncached} 路径。
+     * <p>弱值表不返回快路径：调用点缓存会强引用方法值，破坏弱表语义。
+     *
+     * @return {@link LuaTable}：方法应到该类表查找；{@link LuaNil#SINGLETON}：确定没有
+     *         {@code __index} 表（结果为 nil）；{@code null}：无法解析，需回退完整读取。
      */
-    public Object lookupMethodForCall(TruffleString key) {
+    public Object getMethodIndexTable(TruffleString key) {
         LuaTableHash hash = this.hashPart;
         int h = LuaTableHash.stringHash(key);
         if (hash == null || !hash.mightContain(h)) {
@@ -292,14 +301,8 @@ public final class LuaTable extends LuaValue {
                 return LuaNil.SINGLETON;
             }
             Object indexValue = metatable.getCachedIndexValue();
-            if (indexValue instanceof LuaTable classTable) {
-                LuaTableHash classHash = classTable.hashPart;
-                if (classHash != null) {
-                    Object value = classHash.getOrDefault(key, h, LuaNil.SINGLETON);
-                    if (value != LuaNil.SINGLETON) {
-                        return unwrapWeak(value);
-                    }
-                }
+            if (indexValue instanceof LuaTable classTable && !classTable.weakValues) {
+                return classTable;
             }
         }
         return null;

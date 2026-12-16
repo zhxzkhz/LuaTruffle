@@ -39,6 +39,8 @@ final class LuaTableHash {
     private Entry[] buckets;
     private int size;
     private int modCount;
+    /** 任意写（含已有键的值更新）的版本，供调用点内联缓存失效。 */
+    private int writeVersion;
 
     /**
      * 已出现过的键的 64 位指纹（{@code 1L << hash}）。只增不减：删除键后对应位仍保留，
@@ -81,6 +83,10 @@ final class LuaTableHash {
     /** 结构变更计数（新增/删除键），供 next 的键快照缓存失效。 */
     int modCount() {
         return modCount;
+    }
+
+    int writeVersion() {
+        return writeVersion;
     }
 
     private static int spread(int hash) {
@@ -250,6 +256,7 @@ final class LuaTableHash {
         if (entry != null) {
             Object previous = entry.value;
             entry.value = value;
+            writeVersion++;
             return previous;
         }
         if (key instanceof TruffleString stringKey) {
@@ -265,6 +272,7 @@ final class LuaTableHash {
         buckets[bucket] = new Entry(key, hash, value, buckets[bucket]);
         size++;
         modCount++;
+        writeVersion++;
         return null;
     }
 
@@ -282,6 +290,7 @@ final class LuaTableHash {
                 }
                 size--;
                 modCount++;
+                writeVersion++;
                 return entry.value;
             }
             previous = entry;
@@ -341,5 +350,6 @@ final class LuaTableHash {
                 current.value = operator.apply(current.value);
             }
         }
+        writeVersion++;
     }
 }
